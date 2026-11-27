@@ -159,7 +159,7 @@ Page({
   },
   applyServerAudio(value) {
     if (this._user !== ui.userId() || this._authVersion !== undefined && this._authVersion !== auth.version()) return;
-    this.setData({ driverManaged: this.driverManaged() });
+    this.setData({ driverManaged: this.driverManaged(), canReconnectAfterReturn: value.canReconnectAfterReturn });
     if (!value.active && this._serverSession) {
       this._serverSession = false; this._userPaused = false;
       if (!value.error) this._serverFailedKey = '';
@@ -173,7 +173,8 @@ Page({
     if (value.active) this._serverSession = true;
     if (value.pausedIntent && this._serverExtraRequest) { this._serverExtraRequest = null; audio.stop('tour-extra'); }
     const state = value.state, visit = this.data.visit, route = this.data.route;
-    const interruptionNotice = interruption.snapshot().active ? '其他应用正在使用音频，讲解已暂停' : '音频已暂停，请点击重新连接继续收听';
+    const interruptionNotice = this.data.driverManaged && interruption.canRetryFollowing() ? '语音或通话结束后，可点击重新连接'
+      : interruption.snapshot().active ? '其他应用正在使用音频，讲解已暂停' : '音频已暂停，请点击重新连接继续收听';
     if (!state) {
       const readiness = this.serverAudioReadiness();
       if (['room-ended', 'room-reconnecting'].includes(readiness.code)) { this.applyServerReadiness(readiness); return; }
@@ -252,11 +253,15 @@ Page({
     if (this.data.busy || this.data.loading || this._asking || this.data.chatOpen || this.data.audioRecovering || this._audioRetry || tourAudio.snapshot().creating) return;
     const room = translation.snapshot().room, readiness = this.serverAudioReadiness();
     if (tourAudio.supported() && room && !room.isHost && readiness.code !== 'ready') { this.applyServerReadiness(readiness); return; }
-    if (!interruption.resumeManually()) { my.showToast({ content: '其他应用正在使用音频，请结束后重试', type: 'none' }); return; }
-    if (!this.driverManaged()) { this.play(true); return; }
+    const following = this.driverManaged();
+    if (!interruption.resumeManually(following)) { my.showToast({ content: '其他应用正在使用音频，请结束后重试', type: 'none' }); return; }
+    if (!following) { this.play(true); return; }
     this._manualBrowse = false;
     const playback = audio.snapshot();
-    if (playback.live && playback.owner === 'tour') audio.pause();
+    if (playback.live && playback.owner === 'tour') {
+      if (interruption.isIOS()) audio.stop('tour');
+      else audio.pause();
+    }
     this._audioRetry = this.ensureServerAudio('', true).then(state => state && tourAudio.control('realign', {}, state.sessionId))
       .then(state => state && tourAudio.setPaused(false, state.sessionId))
       .catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); }).finally(() => { this._audioRetry = null; });

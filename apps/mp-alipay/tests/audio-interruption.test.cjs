@@ -31,6 +31,22 @@ test('official interruption callbacks register once and require manual resume af
   assert.equal(interruption.blocked(), false);
 });
 
+test('only a foreground iOS follow retry can clear an interruption with a missing end', () => {
+  for (const platform of ['iOS', 'Android']) {
+    const { fixture, handlers, interruption } = setup();
+    fixture.my.getSystemInfoSync = () => ({ platform });
+    interruption.setForeground(false);
+    handlers.begin();
+    assert.equal(interruption.resumeManually(true), false);
+    interruption.setForeground(true);
+    assert.equal(interruption.resumeManually(), false);
+    assert.equal(interruption.resumeManually(true), platform === 'iOS');
+    handlers.end(); interruption.resumeManually();
+    handlers.begin();
+    assert.equal(interruption.resumeManually(true), false);
+  }
+});
+
 test('missing or partially registered APIs preserve the existing player without a stuck interruption', () => {
   const absent = harness();
   assert.equal(absent.load('services/audio-interruption').snapshot().supported, false);

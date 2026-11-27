@@ -39,7 +39,7 @@ function dispose() {
   old.stop(); if (!backgroundContext) old.destroy();
   backgroundContext = false;
 }
-function create(token) {
+function create(token, restoreMediaVolume) {
   const useBackground = config.background && config.backgroundAudio && ['tour', 'audio-probe'].includes(owner) && /^https:\/\//i.test(queue[index].url) && typeof my.getBackgroundAudioManager === 'function';
   if (!useBackground && !my.createInnerAudioContext) throw Error('当前支付宝版本不支持音频，请更新客户端');
   const warm = !useBackground && prepared && prepared.item === queue[index] ? prepared : null;
@@ -53,6 +53,9 @@ function create(token) {
   const valid = () => token === generation && active === context && revision === contextVersion;
   if (useBackground) { context.title = queue[index].title || '寻迹 · 城市漫游'; context.singer = ''; context.startTime = pendingSeek || 0; }
   else { context.autoplay = false; context.obeyMuteSwitch = false; }
+  if (useBackground && restoreMediaVolume) {
+    try { context.volume = 1; } catch (_) {}
+  }
   listeners.Play = () => {
     if (!valid()) return;
     if (!backgroundListening.allowed() || interruption.blocked()) { pause(); return; }
@@ -112,7 +115,7 @@ function snapshot() {
   return { owner, playing: playing && !failed, requested: !!queue[index] && !paused && !failed, nativePaused, nativeControl, live: livePlayback, index, item: queue[index] || null, time: video ? video.time : pendingSeek !== null ? pendingSeek : context ? context.currentTime || 0 : 0, duration: video ? video.duration : context ? context.duration || 0 : 0, failed, generation, lastError };
 }
 function notify() { if (hooks.change) hooks.change(snapshot()); }
-function next(token) {
+function next(token, restoreMediaVolume = false) {
   if (token !== generation) return;
   if (!backgroundListening.allowed()) { paused = true; pauseRequested = true; }
   dispose();
@@ -140,7 +143,7 @@ function next(token) {
     if (!hooks.video) { if (hooks.error) hooks.error(Error('此页面暂不支持段间视频')); video = null; index++; next(token); return; }
     hooks.video(Object.assign({}, item, { startTime: video.time, paused }), token); notify(); return;
   }
-  create(token);
+  create(token, restoreMediaVolume);
   if (backgroundContext || context.src !== item.url) context.src = item.url;
   if (paused) context.pause();
   if (!paused && !backgroundContext) context.play();
@@ -159,7 +162,7 @@ function playLive(nextOwner, item, nextHooks = {}, options = {}) {
   stop();
   owner = nextOwner; queue = [Object.assign({}, item, { kind: 'live' })]; hooks = nextHooks;
   livePlayback = true; paused = !!options.paused; pauseRequested = paused;
-  next(generation);
+  next(generation, options.restoreMediaVolume);
 }
 function updateLive(item) {
   if (!livePlayback || !queue[index]) return;

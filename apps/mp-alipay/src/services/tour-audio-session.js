@@ -40,6 +40,7 @@ function api(owner, endpoint, options = {}) {
 function snapshot() { const owner = session || pending, state = session && session.state || null, playback = audio.snapshot(); return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state,
   context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId, language: owner.options.language } : null,
   audible: audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
+  canReconnectAfterReturn: !!(owner && owner.canReconnectAfterReturn),
   recovering: !!(session && session.recovering), lagSeconds: state && playback.live ? Math.max(0, state.mediaTimeSeconds - playback.time) : 0,
   pausedIntent: !!(owner && owner.pausedIntent), heldIntent: !!(owner && owner.heldIntent), stalled: !!(session && session.stalled), interruption: interruption.snapshot(), error: playbackFailure || owner && owner.controlFailure && owner.controlFailure.message || failure }; }
 function diagnostics() {
@@ -144,7 +145,7 @@ function play(owner) {
     },
     error(error) { if (owns(owner) && (!owner.reconnecting || audio.snapshot().generation !== owner.reconnectingGeneration)) { playbackFailure = error.message; diag('tour-audio-error', diagnostics()); publish(); } },
     interrupted() { if (owns(owner) && !owner.heldIntent) control('hold').catch(() => {}); }
-  }, { paused: owner.pausedIntent || owner.heldIntent });
+  }, { paused: owner.pausedIntent || owner.heldIntent, restoreMediaVolume: owner.options.following && interruption.isIOS() });
   owner.playbackGeneration = audio.snapshot().generation;
   diag('tour-audio-start', diagnostics());
 }
@@ -153,6 +154,7 @@ function checkProgress(owner) {
   if (!foreground || owner.reconnecting || !playback.live || !playback.item || playback.item.id !== owner.id
     || !playback.requested || playback.failed || owner.state.paused || owner.state.held) { owner.progressAt = now; return; }
   if (Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
+    if (owner.focusRetryGeneration != null && playback.generation > owner.focusRetryGeneration) owner.focusRetryGeneration = null;
     owner.mediaTime = playback.time; owner.progressAt = now;
     if (owner.stalled) { owner.stalled = false; playbackFailure = ''; }
   } else if (now - owner.progressAt >= 20000 && !owner.stalled) {
@@ -267,7 +269,7 @@ async function refresh() {
     const state = await pendingRequest;
     if (!accept(owner, state)) return owns(owner) ? owner.state : null;
     const playback = audio.snapshot(), now = Date.now();
-    if (foreground && !interruption.blocked() && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
+    if (foreground && !interruption.blocked() && owner.focusRetryGeneration == null && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
       && (playback.failed || owner.stalled || state.status === 'disconnected') && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
       recordLifecycle(owner, 'foreground-recovery');
       owner.recoveryAttempts = (owner.recoveryAttempts || 0) + 1; owner.nextRecoveryAt = now + 10000 * owner.recoveryAttempts;
@@ -371,6 +373,8 @@ function stop(error = '') {
 interruption.subscribe((value, event) => {
   const owner = session || pending;
   if (owner) recordLifecycle(owner, 'audio-interruption-' + event);
+  if (owner && owner.options.following && (event === 'ios-foreground' || event === 'foreground-interrupted')) owner.canReconnectAfterReturn = true;
+  if (owner && event === 'manual-retry-after-return') owner.focusRetryGeneration = audio.snapshot().generation;
   if (owner && event === 'begin') control('pause').catch(() => {});
   publish();
 });
