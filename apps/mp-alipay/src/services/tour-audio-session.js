@@ -374,7 +374,7 @@ interruption.subscribe((value, event) => {
   const owner = session || pending;
   if (owner) recordLifecycle(owner, 'audio-interruption-' + event);
   if (owner && owner.options.following && (event === 'ios-foreground' || event === 'foreground-interrupted')) owner.canReconnectAfterReturn = true;
-  if (owner && event === 'manual-retry-after-return') owner.focusRetryGeneration = audio.snapshot().generation;
+  if (owner && event === 'manual-interruption-retry') owner.focusRetryGeneration = audio.snapshot().generation;
   if (owner && event === 'begin') control('pause').catch(() => {});
   publish();
 });

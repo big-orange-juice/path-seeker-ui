@@ -193,8 +193,6 @@ test('iPhone 18.5 foreground retry replaces the ducked follow stream when interr
   events.begin(); await tick();
   reply(fixture.requests[1], { paused: true }); await tick();
   manager.volume = 0.08;
-  page.retryAudio();
-  assert.equal(fixture.requests.length, 2);
   fixture.app.onHide(); fixture.app.onShow();
   assert.equal(assignments(), 1);
   assert.equal(service.snapshot().interruption.active, true);
@@ -231,6 +229,25 @@ async function retryFollow(tour) {
     tour.reply(request, { paused: false, status: 'streaming' }); await tick();
   }
 }
+
+test('iPhone foreground hang-up without hide, show or interruption end permits one manual reconnect', async context => {
+  const tour = iPhoneFollow(context), { fixture, page, manager, service } = tour;
+  const events = interruptionEvents(fixture);
+  await tour.start();
+  events.begin(); await tick();
+  tour.reply(fixture.requests[1], { paused: true }); await tick();
+  manager.volume = 0.08;
+  assert.equal(tour.assignments(), 1);
+  assert.equal(page.data.paused, true);
+  assert.match(page.data.followStatus, /结束后.*重新连接/);
+  await retryFollow(tour);
+  assert.equal(tour.assignments(), 2);
+  assert.equal(manager.volume, 1);
+  assert.equal(service.snapshot().interruption.resumeRequired, false);
+  assert.equal(fixture.load('services/audio').snapshot().playing, true);
+  events.end();
+  assert.equal(fixture.requests.length, 5);
+});
 
 test('iOS voice call still occupying audio after app switch permits one explicit attempt per tap', async context => {
   const tour = iPhoneFollow(context), { fixture, service, manager } = tour;

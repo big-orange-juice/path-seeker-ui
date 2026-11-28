@@ -67,6 +67,39 @@ test('joining a connected room enables autoplay and range detection, leaving swi
   assert.equal(stops, 1);
 });
 
+test('manual room-code join starts following and driver polling before the visitor socket opens', async t => {
+  const h = harness(), navigation = h.page('tour'), entry = h.page('translation-room');
+  const translation = h.load('services/translation-session');
+  let socket;
+  h.load('services/translation-room').connect = (_, hooks) => {
+    socket = hooks;
+    return { close() {} };
+  };
+  navigation._user = userId;
+  navigation.setData({ tourStage: 'navigation', visit: { visitId: 'visit', status: 1 } });
+  navigation.onShow();
+  navigation.onHide();
+  t.after(() => navigation.onUnload());
+  let returned = false;
+  h.my.navigateBack = () => { returned = true; navigation.onShow(); };
+  entry._visible = true;
+  entry.inputCode({ detail: { value: '12345678' } });
+  const joining = entry.join();
+  const request = h.requests.find(item => item.options.url.endsWith('/join'));
+  request.ok({ roomId, code: '12345678', status: 'paused', isHost: false });
+  await joining;
+  assert.equal(returned, true);
+  assert.equal(translation.snapshot().disconnected, true);
+  assert.equal(translation.snapshot().following, true);
+  assert.equal(navigation.data.locationEnabled, true);
+  assert.equal(navigation.data.autoplay, true);
+  assert.equal(navigation.data.following, true);
+  assert.ok(h.requests.some(item => item.options.url.endsWith('/location') && !item.aborted));
+  navigation.toggleTracking();
+  socket.open();
+  assert.equal(navigation.data.locationEnabled, false);
+});
+
 test('host, closed and disconnected rooms cannot enable driver following', () => {
   for (const state of [
     { room: { roomId, status: 'live', isHost: true } },

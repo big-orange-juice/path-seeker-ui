@@ -104,6 +104,11 @@ function update(values) {
   listeners.forEach(listener => listener(snapshot()));
 }
 function subscribe(listener) { listeners.add(listener); listener(snapshot()); return () => listeners.delete(listener); }
+function driverRoomAvailable(value) {
+  const room = value.room;
+  return !!(room && typeof room.roomId === 'string' && room.roomId && !room.isHost && !['closed', 'draining'].includes(room.status)
+    && (value.openingJoinedRoom || !value.disconnected || tourAudio.activeForRoom(room.roomId)));
+}
 const questions = createQuestions({ state: () => state, update, connection: () => connection });
 function setLanguage(language) { update({ language: roomLocale(language) }); }
 function prepareEntry(language) { if (!state.room) setLanguage(language); }
@@ -115,7 +120,7 @@ function disconnect(preserveRecovery = false) {
   questions.reset(false);
   if (previous) previous.close(true);
   pendingTranslations.clear();
-  if (state.room) update({ disconnected: true, reconnecting: !!desired, speaking: false, audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false });
+  if (state.room) update({ openingJoinedRoom: false, disconnected: true, reconnecting: !!desired, speaking: false, audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false });
 }
 function reset(preserveLanguage = false) {
   state = empty(preserveLanguage ? state.language : 'zh-CN');
@@ -128,7 +133,7 @@ function event(message) {
   if (questions.event(message)) return;
   const payload = message.payload || {}, values = { feed: feed.accept(message) };
   if (message.type === 'subscription.ready' || message.type === 'subscription.changed') {
-    values.room = payload.room; values.notice = '已加入，等待下一段讲解'; values.disconnected = false; values.reconnecting = false;
+    values.room = payload.room; values.notice = '已加入，等待下一段讲解'; values.disconnected = false; values.reconnecting = false; values.openingJoinedRoom = false;
     values.inputDraining = !!(payload.room && payload.room.inputDraining);
     retryCount = 0;
     if (payload.room && !payload.room.isHost && message.targetLanguage) values.language = roomLocale(message.targetLanguage);
@@ -182,24 +187,24 @@ function attach(room, language, restored = null) {
   recovery.remove(userId);
   const current = version;
   desired = null;
-  update({ room, language: selectedLanguage, speaking: false, paused: restored ? restored.paused : false, following: restored ? restored.following : true,
+  update({ room, language: selectedLanguage, openingJoinedRoom: !room.isHost && !restored, speaking: false, paused: restored ? restored.paused : false, following: restored ? restored.following : true,
     audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false, reconnecting: !!restored, disconnected: !room.isHost, error: '', notice: room.isHost ? '房间已创建，可返回导航；开始讲解后保持麦克风开启' : '正在连接…' });
   remember();
   let disconnectedDuringConnect = false;
   try {
     const next = rooms.connect(room, {
-      open: () => { if (current === version && !restored) update({ disconnected: false }); },
+      open: () => { if (current === version && !restored) update({ disconnected: false, openingJoinedRoom: false }); },
       event: message => { if (current === version) event(message); },
       error: error => { if (current === version) update({ error: error.message }); },
       playback: value => { if (current === version) update({ audioPlaying: value.playing, audioPending: value.pending === undefined ? !!value.requested : value.pending }); },
       playbackError: error => { if (current === version) update({ audioPlaying: false, audioError: '译音播放失败：' + error.message }); },
       interrupted: () => { if (current === version) { update({ paused: true, audioPending: false, audioPlaying: false, notice: '其他内容正在播放，回到房间可恢复收听' }); remember(); } },
-      disconnected: () => { if (current === version) { disconnectedDuringConnect = true; questions.reset(false); connection = null; pendingTranslations.clear(); update({ disconnected: true, reconnecting: !!desired, speaking: false, inputDraining: false, translationPending: false, notice: '连接中断，正在重连；这段时间的讲话不会补传' }); scheduleRecovery(); } },
+      disconnected: () => { if (current === version) { disconnectedDuringConnect = true; questions.reset(false); connection = null; pendingTranslations.clear(); update({ disconnected: true, openingJoinedRoom: false, reconnecting: !!desired, speaking: false, inputDraining: false, translationPending: false, notice: '连接中断，正在重连；这段时间的讲话不会补传' }); scheduleRecovery(); } },
     });
     if (current !== version || disconnectedDuringConnect) { next.close(true); return; }
     connection = next;
     if (state.paused) connection.pause(true);
-  } catch (error) { update({ disconnected: true, reconnecting: !!desired }); scheduleRecovery(); throw error; }
+  } catch (error) { update({ disconnected: true, openingJoinedRoom: false, reconnecting: !!desired }); scheduleRecovery(); throw error; }
 }
 async function startSpeaking() {
   if (!connection || !state.room || !state.room.isHost) throw Error('请先返回讲解房间');
@@ -264,5 +269,5 @@ interruption.subscribe((value, event) => {
   update({ paused: continuous ? state.paused : true, audioPlaying: false, audioPending: false, notice: '其他内容正在播放，回到房间可恢复收听' });
   remember();
 });
-module.exports = { snapshot, subscribe, attach, event, prepareEntry, setLanguage, disconnect, startSpeaking, togglePause, end, changeLanguage, leave, suspend, resume, recoverRoom, setFollowing, yieldToTour,
+module.exports = { snapshot, subscribe, driverRoomAvailable, attach, event, prepareEntry, setLanguage, disconnect, startSpeaking, togglePause, end, changeLanguage, leave, suspend, resume, recoverRoom, setFollowing, yieldToTour,
   startQuestion: questions.start, stopQuestion: () => questions.stop(), cancelQuestion: () => questions.stop(true), listenQuestions: questions.listen, stopQuestions: questions.stopPlayback };

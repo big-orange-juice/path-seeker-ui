@@ -43,7 +43,7 @@ test('only a foreground iOS follow retry can clear an interruption with a missin
     assert.equal(interruption.resumeManually(true), platform === 'iOS');
     handlers.end(); interruption.resumeManually();
     handlers.begin();
-    assert.equal(interruption.resumeManually(true), false);
+    assert.equal(interruption.resumeManually(true), platform === 'iOS');
   }
 });
 

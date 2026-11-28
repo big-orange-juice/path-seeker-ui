@@ -321,7 +321,9 @@ Page({
     if (rememberedLocale && rememberedLocale !== this.data.locale) { const selected = getApp().globalData.selectedRoute; getApp().globalData.selectedRoute = ''; this.chooseLocale({ detail: { value: Math.max(0, locales.findIndex(l => l.value === rememberedLocale)) } }, selected); return; }
     const selected = getApp().globalData.selectedRoute;
     if (selected) { getApp().globalData.selectedRoute = ''; this._backgroundResume = null; this._askResume = null; this.selectRoute(selected, true); return; }
-    if (this.data.locationEnabled) this.watchLocation(true);
+    const alreadyTracking = this.data.locationEnabled;
+    this.syncDriverFollowing();
+    if (alreadyTracking && this.data.locationEnabled) this.watchLocation(true);
     if (getApp().globalData.openChat) { getApp().globalData.openChat = false; this.ask(); return; }
     if (this._askResume || this._asking && tourAudio.active()) this.resumeAfterAsk();
     else if (this._extraReturn) { const snapshot = this._extraReturn; this._extraReturn = null; this._backgroundResume = null; this.restorePlayback(snapshot); }
@@ -664,8 +666,7 @@ Page({
   toggleQueue() { if (this.data.videoItem) return; const opening = !this.data.queueOpen; this.clearArrivalPrompt(); this.setData({ queueOpen: opening, contentOpen: false }); this.syncServerPreferences(); if (!opening) this.startNextSequence(); },
   closeQueue() { this.setData({ queueOpen: false }); this.syncServerPreferences(); this.startNextSequence(); },
   driverRoomAvailable() {
-    const state = translation.snapshot(), room = state.room;
-    return Boolean(room && typeof room.roomId === 'string' && room.roomId && !room.isHost && (!state.disconnected || tourAudio.activeForRoom(room.roomId)) && !['closed', 'draining'].includes(room.status));
+    return translation.driverRoomAvailable(translation.snapshot());
   },
   prepareDriverAlignment(explicit = false) {
     if (this.serverAudioEnabled() || tourAudio.active()) return false;
