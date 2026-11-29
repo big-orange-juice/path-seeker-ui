@@ -54,6 +54,7 @@ page { height: 100%; overflow: hidden; }
 .map-tools .tool-button { display: flex; flex-shrink: 0; align-items: center; justify-content: center; width: 62rpx; height: 60rpx; padding: 0; border-radius: 14rpx; background: transparent; color: #263f55; }
 .map-tools .tool-button.active { background: #e4f0ea; color: #183e43; }
 .map-tools .tool-button:disabled { background: transparent; }
+.map-tools .tool-diagnostics { font-size: 22rpx; line-height: 1.2; white-space: nowrap; }
 .tool-divider { width: 42rpx; height: 1rpx; margin: 3rpx 0; background: #d4e0d9; }
 .tool-glyph { font-size: 38rpx; line-height: 1; font-weight: 300; }
 .tool-icon { position: relative; display: block; width: 34rpx; height: 34rpx; color: currentColor; }

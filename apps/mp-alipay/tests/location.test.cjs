@@ -38,11 +38,33 @@ test('fresh GCJ driver fixes preserve server sample time, convert for arrival an
 
 test('old, malformed and stopped coordinates cannot become arrival fixes', async t => {
   const fixture = setup(t);
-  for (const change of [{ sampledAt: new Date(Date.now() - 16000).toISOString() }, { longitude: null }, { roomId: 'another' }, { accuracy: null }, { status: 'stopped' }]) {
+  for (const change of [{ sampledAt: new Date(Date.now() - 16000).toISOString() }, { sampledAt: new Date(Date.now() + 32000).toISOString() }, { longitude: null }, { roomId: 'another' }, { accuracy: null }, { status: 'stopped' }]) {
     fixture.h.requests.at(-1).ok(result(change)); await tick();
     assert.equal(fixture.fixes.length, 0); t.mock.timers.tick(1000);
   }
   fixture.stop(); assert.equal(fixture.nativeCalls(), 0);
+});
+
+test('a driver clock five seconds ahead produces moving fixes that expire after the last distinct report', async t => {
+  const fixture = setup(t);
+  const serverTimestamp = time => new Date(time).toISOString().replace('Z', '4292+00:00');
+  const snapshot = () => result({ sampledAt: serverTimestamp(Date.now() + 5000), serverTime: serverTimestamp(Date.now()) });
+  fixture.h.requests[0].ok(snapshot()); await tick();
+  assert.equal(fixture.fixes.length, 1);
+  assert.equal(fixture.fixes[0].timestamp, Date.now());
+  t.mock.timers.tick(1000);
+  const second = { ...snapshot(), longitude: 116.3918 };
+  fixture.h.requests[1].ok(second); await tick();
+  assert.equal(fixture.fixes.length, 2);
+  assert.equal(fixture.fixes[1].gcj.longitude, second.longitude);
+  t.mock.timers.tick(1000);
+  fixture.h.requests[2].ok({ ...second, serverTime: serverTimestamp(Date.now()) }); await tick();
+  assert.equal(fixture.fixes.length, 2);
+  const previousErrors = fixture.errors.length;
+  t.mock.timers.tick(14000);
+  assert.equal(fixture.errors.length, previousErrors + 1);
+  assert.equal(fixture.errors.at(-1).reason, 'driverWaiting');
+  fixture.stop();
 });
 
 test('leaving or changing rooms aborts requests and discards late responses', async t => {

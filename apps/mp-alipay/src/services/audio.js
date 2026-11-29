@@ -31,21 +31,52 @@ function prepareNext(token) {
     warm.src = item.url;
   } catch (_) { if (prepared && prepared.context === warm) discardPrepared(); }
 }
-function dispose() {
+let nativeStop = null;
+async function stopBackgroundAndWait(player, signal, listener) {
+  let timeout;
+  const stopped = new Promise(resolve => {
+    signal.done = () => resolve('native-stop');
+    // 已暂停的支付宝播放器可能不再回送 Stop，避免重连一直等待。
+    timeout = setTimeout(() => resolve('native-stop-timeout'), 1000);
+  });
+  try {
+    player.stop();
+    return await stopped;
+  } finally {
+    clearTimeout(timeout);
+    signal.done = null;
+    if (player.offStop) player.offStop(listener);
+  }
+}
+function dispose(waitForStop = false) {
   contextVersion++;
   const old = context; context = null;
   if (!old) return;
-  Object.keys(listeners).forEach(name => { if (old['off' + name]) old['off' + name](listeners[name]); });
-  old.stop(); if (!backgroundContext) old.destroy();
+  const background = backgroundContext, signal = nativeStop, listener = listeners.Stop;
   backgroundContext = false;
+  nativeStop = null;
+  const wait = waitForStop && background && signal;
+  Object.keys(listeners).forEach(name => {
+    if ((!wait || name !== 'Stop') && old['off' + name]) old['off' + name](listeners[name]);
+  });
+  if (wait) return stopBackgroundAndWait(old, signal, listener);
+  old.stop(); if (!background) old.destroy();
 }
-function create(token, restoreMediaVolume) {
+function prepareBackgroundPlayer() {
+  try {
+    const manager = my.getBackgroundAudioManager();
+    const required = ['play', 'pause', 'stop', 'onPlay', 'onPause', 'onStop', 'onError', 'onTimeUpdate', 'onEnded', 'onCanPlay'];
+    if (manager && required.every(name => typeof manager[name] === 'function')) return manager;
+  } catch (_) {}
+  throw Error('支付宝音频播放器暂未就绪，请稍后重新连接');
+}
+function create(token, { restoreMediaVolume }) {
   const useBackground = config.background && config.backgroundAudio && ['tour', 'audio-probe'].includes(owner) && /^https:\/\//i.test(queue[index].url) && typeof my.getBackgroundAudioManager === 'function';
   if (!useBackground && !my.createInnerAudioContext) throw Error('当前支付宝版本不支持音频，请更新客户端');
   const warm = !useBackground && prepared && prepared.item === queue[index] ? prepared : null;
   if (warm) { prepared = null; warm.context.offError(warm.error); }
   else discardPrepared();
-  context = useBackground ? my.getBackgroundAudioManager() : warm ? warm.context : my.createInnerAudioContext();
+  context = useBackground ? prepareBackgroundPlayer() : warm ? warm.context : my.createInnerAudioContext();
   backgroundContext = useBackground;
   const active = context;
   const revision = ++contextVersion;
@@ -71,7 +102,8 @@ function create(token, restoreMediaVolume) {
     playing = false; notify();
   };
   listeners.Pause = stopped;
-  listeners.Stop = stopped;
+  const signal = nativeStop = {};
+  listeners.Stop = () => { if (signal.done) signal.done(); else stopped(); };
   listeners.TimeUpdate = () => {
     if (!valid()) return;
     if (!backgroundListening.allowed() || interruption.blocked()) { pause(); return; }
@@ -115,7 +147,7 @@ function snapshot() {
   return { owner, playing: playing && !failed, requested: !!queue[index] && !paused && !failed, nativePaused, nativeControl, live: livePlayback, index, item: queue[index] || null, time: video ? video.time : pendingSeek !== null ? pendingSeek : context ? context.currentTime || 0 : 0, duration: video ? video.duration : context ? context.duration || 0 : 0, failed, generation, lastError };
 }
 function notify() { if (hooks.change) hooks.change(snapshot()); }
-function next(token, restoreMediaVolume = false) {
+function next(token, options = {}) {
   if (token !== generation) return;
   if (!backgroundListening.allowed()) { paused = true; pauseRequested = true; }
   dispose();
@@ -143,7 +175,7 @@ function next(token, restoreMediaVolume = false) {
     if (!hooks.video) { if (hooks.error) hooks.error(Error('此页面暂不支持段间视频')); video = null; index++; next(token); return; }
     hooks.video(Object.assign({}, item, { startTime: video.time, paused }), token); notify(); return;
   }
-  create(token, restoreMediaVolume);
+  create(token, options);
   if (backgroundContext || context.src !== item.url) context.src = item.url;
   if (paused) context.pause();
   if (!paused && !backgroundContext) context.play();
@@ -162,7 +194,7 @@ function playLive(nextOwner, item, nextHooks = {}, options = {}) {
   stop();
   owner = nextOwner; queue = [Object.assign({}, item, { kind: 'live' })]; hooks = nextHooks;
   livePlayback = true; paused = !!options.paused; pauseRequested = paused;
-  next(generation, options.restoreMediaVolume);
+  next(generation, options);
 }
 function updateLive(item) {
   if (!livePlayback || !queue[index]) return;
@@ -180,7 +212,7 @@ function resume(expectedOwner) {
   if (video) { if (hooks.videoControl) hooks.videoControl('play'); return; }
   if (failed || !context) { failed = false; next(generation); } else context.play();
 }
-function stop(expectedOwner) {
+function stop(expectedOwner, waitForStop = false) {
   if (expectedOwner && owner !== expectedOwner) return;
   const interrupted = !expectedOwner && hooks.interrupted;
   generation++;
@@ -188,9 +220,10 @@ function stop(expectedOwner) {
   video = null;
   hooks = {}; playing = false; pendingSeek = null; accepting = false; finished = false; paused = false; pauseRequested = false; nativePaused = false; nativeControl = ''; completedItemIds = []; livePlayback = false;
   discardPrepared();
-  dispose();
+  const released = dispose(waitForStop);
   queue = []; index = 0; owner = ''; failed = false; lastError = null; failureTime = 0;
   if (interrupted) interrupted();
+  return released;
 }
 function seek(seconds, expectedOwner) {
   if (livePlayback) return;
@@ -233,4 +266,4 @@ function finishStream(token) {
   if (index >= queue.length) next(token);
 }
 interruption.subscribe(() => { if (interruption.blocked() && (context || video || queue[index])) pause(); });
-module.exports = { playQueue, playLive, updateLive, pause, resume, stop, seek, snapshot, destroy, beginStream, appendStream, finishStream, videoEvent };
+module.exports = { prepareBackgroundPlayer, playQueue, playLive, updateLive, pause, resume, stop, seek, snapshot, destroy, beginStream, appendStream, finishStream, videoEvent };

@@ -119,7 +119,7 @@ Page({
       roomMuted: !!translation.snapshot().paused,
       paused: !!this._userPaused, lockContent: this.driverManaged() ? false : !!(this.data.lockContent || this._visible && (this.data.contentOpen || this.data.queueOpen)) };
   },
-  async ensureServerAudio(startStageId = '', requireIntent = false, recoverMembership = true) {
+  async ensureServerAudio(startStageId = '', requireIntent = false, recoverMembership = true, rebuildForRetry = false) {
     const readiness = this.serverAudioReadiness();
     if (readiness.code !== 'ready') { this.applyServerReadiness(readiness); return null; }
     if (this._asking || this.data.chatOpen) { this.setData({ followStatus: '问答中，讲解暂歇' }); return null; }
@@ -133,7 +133,7 @@ Page({
       && this.serverAudioEnabled() && ['roomId', 'visitId', 'routeId', 'guideId', 'language'].every(name => this.serverAudioOptions()[name] === options[name]);
     this._serverFailedKey = key;
     try {
-      const operation = tourAudio.start(options), intended = tourAudio.captureIntent();
+      const operation = tourAudio.start(options, { rebuildForRetry }), intended = tourAudio.captureIntent();
       const state = await operation;
       if (!current() || !state || tourAudio.snapshot().sessionId !== state.sessionId || (startStageId || requireIntent) && !intended()) throw Object.assign(Error('讲解会话已变更'), { cancelled: true });
       this._serverFailedKey = ''; this._pendingPlayback = null; this._pendingFinish = '';
@@ -151,7 +151,7 @@ Page({
           && translation.snapshot().room && translation.snapshot().room.roomId === options.roomId && translation.snapshot().reconnecting) {
           this._serverFailedKey = ''; this.applyServerReadiness(this.serverAudioReadiness()); return null;
         }
-        if (current()) return this.ensureServerAudio(startStageId, requireIntent, false);
+        if (current()) return this.ensureServerAudio(startStageId, requireIntent, false, rebuildForRetry);
       }
       if (!error.cancelled && current()) { this._serverFailedKey = key; this.setData({ audioError: error.message }); }
       throw error;
@@ -254,15 +254,17 @@ Page({
     const room = translation.snapshot().room, readiness = this.serverAudioReadiness();
     if (tourAudio.supported() && room && !room.isHost && readiness.code !== 'ready') { this.applyServerReadiness(readiness); return; }
     const following = this.driverManaged();
+    const rebuildForRetry = following && interruption.isIOS();
+    if (rebuildForRetry) {
+      try { audio.prepareBackgroundPlayer(); }
+      catch (error) { my.showToast({ content: error.message, type: 'none' }); return; }
+    }
     if (!interruption.resumeManually(following)) { my.showToast({ content: '其他应用正在使用音频，请结束后重试', type: 'none' }); return; }
     if (!following) { this.play(true); return; }
     this._manualBrowse = false;
     const playback = audio.snapshot();
-    if (playback.live && playback.owner === 'tour') {
-      if (interruption.isIOS()) audio.stop('tour');
-      else audio.pause();
-    }
-    this._audioRetry = this.ensureServerAudio('', true).then(state => state && tourAudio.control('realign', {}, state.sessionId))
+    if (!rebuildForRetry && playback.live && playback.owner === 'tour') audio.pause();
+    this._audioRetry = this.ensureServerAudio('', true, true, rebuildForRetry).then(state => state && tourAudio.control('realign', {}, state.sessionId))
       .then(state => state && tourAudio.setPaused(false, state.sessionId))
       .catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); }).finally(() => { this._audioRetry = null; });
   },
@@ -1107,7 +1109,18 @@ Page({
     }
     this.setData({ driverManaged: this.driverManaged() });
     this.syncServerPreferences();
-    if (enabled && this.serverAudioEnabled() && !this._asking) this.ensureServerAudio().then(state => state && tourAudio.setPaused(false, state.sessionId)).catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); });
+    if (enabled && this.serverAudioEnabled() && !this._asking) {
+      const existingSessionId = tourAudio.snapshot().sessionId;
+      const ready = this.ensureServerAudio(), intended = tourAudio.captureIntent();
+      ready.then(state => {
+        if (!state || !intended() || !this.driverManaged() || this._asking || this.data.chatOpen) return;
+        const playback = audio.snapshot();
+        // 新会话在创建时已设置播放源；iPhone 的 Play 回调可能晚于入房成功。
+        if (state.sessionId !== existingSessionId && !state.paused && !state.held
+          && playback.live && playback.requested && playback.item.id === state.sessionId) return;
+        return tourAudio.setPaused(false, state.sessionId);
+      }).catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); });
+    }
   },
   watchLocation(refresh = false) {
     this.setData({ messages: Object.assign({}, this.data.messages, driverMessages(this.data.locale)) });

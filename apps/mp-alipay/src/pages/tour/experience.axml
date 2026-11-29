@@ -36,6 +36,7 @@
                 <button size="mini" class="tool-button {{mapToolsOpen ? 'active' : ''}}" onTap="toggleMapTools" aria-expanded="{{mapToolsOpen}}" aria-label="{{mapToolsOpen ? messages.close : messages.routeTools}}"><text class="tool-glyph">{{mapToolsOpen ? '×' : '⋯'}}</text></button>
                 <block a:if="{{mapToolsOpen}}">
                   <view class="tool-divider" />
+                  <button a:if="{{hasTranslationRoom}}" size="mini" class="tool-button tool-diagnostics" onTap="copyAudioReport" aria-label="复制诊断记录">诊断</button>
                   <button size="mini" class="tool-button {{showRoute ? 'active' : ''}}" onTap="toggleRoute" aria-label="{{showRoute ? messages.hideRoute : messages.showRoute}}"><view class="tool-icon route-icon"><view /></view></button>
                   <button size="mini" class="tool-button" onTap="overview" aria-label="{{messages.overview}}"><text class="tool-glyph">⌗</text></button>
                   <button size="mini" class="tool-button {{following ? 'active' : ''}}" onTap="toggleFollow" disabled="{{!locationEnabled}}" aria-label="{{following ? messages.unfollow : messages.follow}}"><view class="tool-icon nav-icon"><view /></view></button>

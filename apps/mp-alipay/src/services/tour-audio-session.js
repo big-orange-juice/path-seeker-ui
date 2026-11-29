@@ -47,7 +47,7 @@ function diagnostics() {
   const value = snapshot(), state = value.state, playback = audio.snapshot();
   const playing = session && playback.live && playback.item && playback.item.id === session.id && playback.playing && !playback.failed && playback.time > 0;
   const phase = value.active && interruption.blocked() ? 'interrupted' : value.creating ? 'creating' : value.recovering ? 'recovering' : value.error ? 'failed' : value.pausedIntent ? 'paused' : value.heldIntent ? 'held' : value.active ? (playing ? 'playing' : 'connecting') : 'idle';
-  return { version: 'tour-audio-startup-guards-20261113', capturedAt: new Date().toISOString(),
+  return { version: 'tour-audio-ios-rebuild-20261129', capturedAt: new Date().toISOString(),
     active: value.active, creating: value.creating, foreground, sessionId: value.sessionId, roomId: value.roomId,
     phase, error: safeError(value.error), interruption: value.interruption,
     stalled: value.stalled, hasPlaybackError: !!playbackFailure,
@@ -163,28 +163,33 @@ function checkProgress(owner) {
     diag('tour-audio-stalled', diagnostics());
   }
 }
-async function start(options) {
-  if (!options.startStageId) {
-    const saved = checkpoint.read(currentUser(), options);
-    if (saved) options = Object.assign({}, options, { checkpoint: saved });
-  }
+async function start(options, { rebuildForRetry = false } = {}) {
   if (!backgroundListening.allowed() || interruption.blocked()) options = Object.assign({}, options, { paused: true });
   if (!supported()) throw Error('当前支付宝版本不支持后台持续讲解，请更新客户端');
   if (!['roomId', 'visitId', 'routeId'].every(key => validId(options[key]))) throw Error('请先加入房间并开始行程');
   const key = [options.roomId, options.visitId, options.routeId, options.guideId || '', options.language].join('|');
-  if (session && session.key === key && owns(session)) return session.state;
+  if (!rebuildForRetry && session && session.key === key && owns(session)) return session.state;
   if (pending && pending.key === key) return pending.promise;
-  stop();
+  const release = stop('', rebuildForRetry);
+  if (!options.startStageId) {
+    const saved = checkpoint.read(currentUser(), options);
+    if (saved) options = Object.assign({}, options, { checkpoint: saved });
+  }
   const account = auth.current();
   if (!account) throw Error('请先登录');
   diagnosticUser = account.userId; diagnosticAuthVersion = auth.version();
   const owner = { generation, userId: account.userId, authVersion: auth.version(), token: account.accessToken, options: Object.assign({}, options), key,
-    intent: 0, pausedIntent: !!options.paused, heldIntent: false, controls: createCommandQueue(cancelled) };
+    intent: 0, pausedIntent: !!options.paused, heldIntent: false, controls: createCommandQueue(cancelled),
+    focusRetryGeneration: rebuildForRetry ? audio.snapshot().generation : null, canReconnectAfterReturn: rebuildForRetry };
   const previousCreation = creation;
   pending = owner; failure = '';
   recordDetached('create-start', owner);
   owner.promise = (async () => {
     try {
+      if (rebuildForRetry) {
+        const nativeEvent = await release;
+        if (nativeEvent && current(owner)) recordDetached(nativeEvent, owner);
+      }
       if (previousCreation) await previousCreation.catch(() => {});
       if (pending !== owner || owner.generation !== generation || owner.userId !== currentUser() || owner.authVersion !== auth.version()) throw cancelled();
       const result = await api(owner, '/TourAudioSessions', { method: 'POST', data: options });
@@ -196,7 +201,8 @@ async function start(options) {
       recordDetached('create-success', owner);
       pending = null; session = owner;
       checkpoint.save(owner, audio.snapshot(), true);
-      play(owner); publish(); schedule();
+      if (!rebuildForRetry) play(owner);
+      publish(); schedule();
       return owner.state;
     } catch (error) {
       const obsolete = !current(owner);
@@ -355,7 +361,7 @@ function reconnect(owner) {
   })();
   return owner.reconnecting;
 }
-function stop(error = '') {
+function stop(error = '', waitForStop = false) {
   const owner = session;
   if (owner) checkpoint.save(owner, audio.snapshot(), true);
   if (session || pending) recordDetached(pending ? 'create-cancelled' : 'stopped', session || pending, error);
@@ -365,10 +371,12 @@ function stop(error = '') {
   clearTimeout(timer); timer = null;
   if (request) request.abort(); request = null;
   const playback = audio.snapshot();
-  if (playback.live && owner && playback.item && playback.item.id === owner.id) audio.stop('tour');
+  let released;
+  if (playback.live && owner && playback.item && playback.item.id === owner.id) released = audio.stop('tour', waitForStop);
   if (owner && playback.owner === 'tour-extra') audio.stop('tour-extra');
   publish();
-  return owner ? revoke(owner) : Promise.resolve();
+  const revoked = owner ? revoke(owner) : Promise.resolve();
+  return waitForStop ? Promise.all([released, revoked]).then(([event]) => event) : revoked;
 }
 interruption.subscribe((value, event) => {
   const owner = session || pending;

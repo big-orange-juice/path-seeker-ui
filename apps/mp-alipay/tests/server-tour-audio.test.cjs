@@ -184,7 +184,8 @@ test('explicit reconnect after a system interruption realigns before acquiring a
 });
 
 test('iPhone 18.5 foreground retry replaces the ducked follow stream when interruption end is missing', async context => {
-  const { fixture, manager, page, service, start, reply, assignments } = setup(context, false, true);
+  const tour = setup(context, false, true);
+  const { fixture, manager, page, service, start, reply, assignments } = tour;
   fixture.my.getSystemInfoSync = () => ({ platform: 'iOS', model: 'iPhone', system: 'iOS 18.5' });
   fixture.load('app');
   const events = interruptionEvents(fixture);
@@ -201,16 +202,33 @@ test('iPhone 18.5 foreground retry replaces the ducked follow stream when interr
   assert.equal(manager.stopped, true);
   oldPlay(); events.end();
   assert.equal(fixture.load('services/audio').snapshot().playing, false);
-  for (const [index, command] of ['realign', 'resume', 'reconnect'].entries()) {
-    const request = fixture.requests[2 + index];
-    assert.equal(request.options.data.command, command);
-    reply(request, { paused: false }); await tick();
-  }
+  await finishRebuild(tour, 2, 'session-1');
   assert.equal(assignments(), 2);
   assert.notEqual(manager.url, originalUrl);
   assert.equal(manager.volume, 1);
   assert.equal(fixture.load('services/audio').snapshot().playing, true);
   assert.equal(service.diagnostics().recoveryAttempts, 0);
+});
+
+test('iPadOS WeChat hang-up without interruption end permits one foreground retry after repeated app switches', async context => {
+  const tour = setup(context, false, true), { fixture, page, service } = tour;
+  fixture.my.getSystemInfoSync = () => ({ platform: 'iPadOS', system: '27.2.1', model: 'iPad13,1', version: '12.12.56.6000' });
+  fixture.load('app');
+  const events = interruptionEvents(fixture);
+  await tour.start();
+  events.begin(); await tick();
+  tour.reply(fixture.requests[1], { paused: true }); await tick();
+  fixture.app.onHide(); fixture.app.onShow(); fixture.app.onHide();
+  page.retryAudio(); await tick();
+  assert.equal(fixture.requests.length, 2);
+  fixture.app.onShow();
+  assert.equal(service.snapshot().interruption.active, true);
+  assert.match(page.data.followStatus, /结束后.*重新连接/);
+  assert.equal(tour.assignments(), 1);
+  page.retryAudio(); page.retryAudio(); await tick();
+  await finishRebuild(tour, 2, 'session-1');
+  assert.equal(tour.assignments(), 2);
+  assert.equal(service.snapshot().interruption.resumeRequired, false);
 });
 
 function iPhoneFollow(context) {
@@ -220,15 +238,153 @@ function iPhoneFollow(context) {
   return tour;
 }
 
-async function retryFollow(tour) {
-  const start = tour.fixture.requests.length;
-  tour.page.retryAudio(); await tick();
-  for (const [index, command] of ['realign', 'resume', 'reconnect'].entries()) {
-    const request = tour.fixture.requests[start + index];
-    assert.equal(request.options.data.command, command);
-    tour.reply(request, { paused: false, status: 'streaming' }); await tick();
+test('joining with iPhone playback still buffering keeps the original stream for the first and second arrivals', async context => {
+  const tour = iPhoneFollow(context), { fixture, page, manager, service } = tour;
+  manager.play = () => {};
+  page.setData({ following: false, locationEnabled: false });
+  page.syncDriverFollowing();
+  const create = fixture.requests[0];
+  assert.equal(create.options.data.following, true);
+  create.ok({ sessionId: 'session-1', mediaUrl: '/TourAudioSessions/session-1/media.mp3?ticket=test', state: tour.state() });
+  await tick();
+  assert.equal(fixture.load('services/audio').snapshot().playing, false);
+  assert.equal(fixture.requests.length, 1);
+  manager.emit('Play');
+  for (const [order, stageId] of stageIds.entries()) {
+    const pending = service.refresh();
+    tour.reply(fixture.requests.at(-1), { queue: [{ stageId, status: 'queued' }] });
+    await pending;
+    assert.equal(page.data.sequence[0].index, order);
+    assert.equal(page.data.queuedCount, 1);
   }
+  assert.equal(tour.assignments(), 1);
+  assert.ok(fixture.requests.slice(1).every(request => request.options.method === 'GET'));
+});
+
+async function retryFollow(tour) {
+  const start = tour.fixture.requests.length, previous = tour.service.snapshot().sessionId;
+  tour.page.retryAudio(); await tick();
+  await finishRebuild(tour, start, previous);
 }
+
+async function finishRebuild(tour, start, previous) {
+  const { requests } = tour.fixture;
+  assert.equal(requests[start].options.method, 'DELETE');
+  assert.ok(requests[start].options.url.endsWith('/TourAudioSessions/' + previous));
+  requests[start].ok(null); await tick();
+  await finishNewStream(tour, start);
+}
+
+async function finishNewStream(tour, start) {
+  const { requests } = tour.fixture;
+  const create = requests[start + 1], id = 'fresh-' + start;
+  assert.equal(create.options.method, 'POST');
+  assert.match(create.options.url, /\/TourAudioSessions$/);
+  assert.equal(create.options.data.roomId, roomId);
+  assert.equal(create.options.data.visitId, visitId);
+  assert.equal(create.options.data.following, true);
+  create.ok({ sessionId: id, mediaUrl: '/TourAudioSessions/' + id + '/media.mp3?ticket=new-' + start,
+    state: { ...tour.state(), sessionId: id, streamId: id + '-stream' } });
+  await tick();
+  const before = tour.assignments();
+  for (const [index, command] of ['realign', 'resume', 'reconnect'].entries()) {
+    const request = requests[start + 2 + index];
+    assert.equal(tour.assignments(), before);
+    assert.ok(request.options.url.endsWith('/TourAudioSessions/' + id + '/control'));
+    assert.equal(request.options.data.command, command);
+    tour.reply(request, { sessionId: id, streamId: id + '-stream', paused: false, status: 'streaming' }); await tick();
+  }
+  assert.ok(tour.manager.url.includes('ticket=new-' + start + '&'));
+}
+
+test('iOS retry checks availability and obtains the playback manager again after both native stop and server teardown', async context => {
+  const tour = iPhoneFollow(context), { fixture, page, manager, service } = tour;
+  const events = interruptionEvents(fixture);
+  await tour.start(); events.begin(); await tick();
+  tour.reply(fixture.requests[1], { paused: true }); await tick();
+  let toast;
+  fixture.my.showToast = value => { toast = value.content; };
+  fixture.my.getBackgroundAudioManager = () => null;
+  page.retryAudio(); await tick();
+  assert.match(toast, /播放器暂未就绪/);
+  assert.equal(service.snapshot().interruption.active, true);
+  assert.equal(fixture.requests.length, 2);
+  assert.equal(manager.stopped, false);
+  let acquisitions = 0;
+  const preflight = fixture.my.createInnerAudioContext();
+  fixture.my.getBackgroundAudioManager = () => ++acquisitions === 1 ? preflight : manager;
+  manager.stop = () => { manager.stopped = true; };
+  page.retryAudio(); await tick();
+  assert.equal(acquisitions, 1);
+  assert.equal(fixture.requests[2].options.method, 'DELETE');
+  fixture.requests[2].ok(null); await tick();
+  assert.equal(fixture.requests.length, 3);
+  assert.equal(tour.assignments(), 1);
+  manager.emit('Stop');
+  await tick();
+  await finishNewStream(tour, 2);
+  assert.equal(acquisitions, 2);
+  assert.equal(tour.assignments(), 2);
+  assert.ok(service.diagnostics().lifecycle.some(entry => entry.event === 'native-stop'));
+});
+
+test('iOS retry can rebuild after a paused player omits its stop event', async context => {
+  const tour = iPhoneFollow(context);
+  await tour.start();
+  tour.manager.stop = () => {};
+  tour.page.retryAudio(); await tick();
+  tour.fixture.requests[1].ok(null); await tick();
+  assert.equal(tour.fixture.requests.length, 2);
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  await finishNewStream(tour, 1);
+  assert.equal(tour.assignments(), 2);
+  assert.ok(tour.service.diagnostics().lifecycle.some(entry => entry.event === 'native-stop-timeout'));
+});
+
+test('leaving during iOS retry teardown cancels the pending replacement before creation', async context => {
+  const tour = iPhoneFollow(context);
+  await tour.start();
+  tour.page.retryAudio(); await tick();
+  const retry = tour.page._audioRetry;
+  await tour.service.stop();
+  tour.fixture.requests[1].ok(null); await retry;
+  assert.equal(tour.fixture.requests.length, 2);
+  assert.equal(tour.assignments(), 1);
+  assert.equal(tour.service.active(), false);
+});
+
+test('a second call during iOS teardown keeps the replacement silent even if the call ends before creation', async context => {
+  const tour = iPhoneFollow(context), events = interruptionEvents(tour.fixture);
+  await tour.start();
+  tour.page.retryAudio(); await tick();
+  events.begin(); events.end();
+  tour.fixture.requests[1].ok(null); await tick();
+  tour.fixture.requests[2].ok({ sessionId: 'replacement', mediaUrl: '/TourAudioSessions/replacement/media.mp3?ticket=new',
+    state: { ...tour.state(), sessionId: 'replacement' } });
+  await tick();
+  const pause = tour.fixture.requests[3];
+  assert.equal(pause.options.data.command, 'pause');
+  tour.reply(pause, { sessionId: 'replacement', paused: true }); await tick();
+  assert.equal(tour.fixture.requests.length, 4);
+  assert.equal(tour.assignments(), 1);
+  assert.equal(tour.service.snapshot().interruption.resumeRequired, true);
+});
+
+test('iOS retry creating a fresh session waits for realignment and reconnect before assigning its first source', async context => {
+  const tour = iPhoneFollow(context);
+  tour.page.retryAudio(); await tick();
+  const create = tour.fixture.requests[0];
+  assert.match(create.options.url, /TourAudioSessions$/);
+  create.ok({ sessionId: 'session-1', mediaUrl: '/TourAudioSessions/session-1/media.mp3?ticket=test', state: tour.state() });
+  await tick();
+  for (const [index, command] of ['realign', 'resume', 'reconnect'].entries()) {
+    assert.equal(tour.assignments(), 0);
+    const request = tour.fixture.requests[index + 1];
+    assert.equal(request.options.data.command, command);
+    tour.reply(request, { paused: false }); await tick();
+  }
+  assert.equal(tour.assignments(), 1);
+});
 
 test('iPhone foreground hang-up without hide, show or interruption end permits one manual reconnect', async context => {
   const tour = iPhoneFollow(context), { fixture, page, manager, service } = tour;
@@ -246,7 +402,7 @@ test('iPhone foreground hang-up without hide, show or interruption end permits o
   assert.equal(service.snapshot().interruption.resumeRequired, false);
   assert.equal(fixture.load('services/audio').snapshot().playing, true);
   events.end();
-  assert.equal(fixture.requests.length, 5);
+  assert.equal(fixture.requests.length, 7);
 });
 
 test('iOS voice call still occupying audio after app switch permits one explicit attempt per tap', async context => {
@@ -600,7 +756,7 @@ test('playback diagnostics identify server and native state without exposing med
   manager.emit('Error', { errorMessage: 'https://test/media.mp3?ticket=secret Authorization: Bearer access' });
   page.copyAudioReport();
   const report = JSON.parse(fixture.clipboard);
-  assert.equal(report.version, 'tour-audio-startup-guards-20261113');
+  assert.equal(report.version, 'tour-audio-ios-rebuild-20261129');
   assert.equal(report.sessionId, 'session-1');
   assert.equal(report.player.failed, true);
   assert.equal(report.selectedStageId, stageIds[0]);

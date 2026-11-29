@@ -28,7 +28,7 @@ function init() {
 function isIOS() {
   try {
     const device = my.getSystemInfoSync();
-    return /^ios$/i.test(device.platform) || /^iPhone/i.test(device.model) || /^iOS\b/i.test(device.system);
+    return /^(iOS|iPadOS)$/i.test(device.platform) || /^(iPhone|iPad)/i.test(device.model) || /^(iOS|iPadOS)\b/i.test(device.system);
   } catch (_) { return false; }
 }
 function setForeground(value) {

@@ -4,6 +4,11 @@ const translation = require('./translation-session');
 const { gcj02ToWgs84 } = require('../shared/map-coordinates');
 const { diag } = require('./diag');
 const MAX_FIX_AGE_MS = 15000;
+const MAX_DRIVER_CLOCK_LEAD_MS = 30000;
+function parseServerTime(value) {
+  // .NET 可返回七位小数秒，把它规整为 iOS 能稳定解析的毫秒格式，同时保留时区。
+  return typeof value === 'string' ? Date.parse(value.replace(/(\.\d{3})\d+(?=Z$|[+-]\d{2}:\d{2}$)/, '$1')) : NaN;
+}
 let foreground = true;
 function setForeground(visible) { foreground = visible; }
 function reportCapabilities() { diag('location-capabilities', { source: 'driver', polling: true }); }
@@ -25,13 +30,13 @@ function watch(onFix, onError) {
     try {
       const result = await pending;
       if (closed || current !== generation || userVersion !== auth.version()) return;
-      const sampledAt = Date.parse(result.sampledAt), serverTime = Date.parse(result.serverTime), now = Date.now();
-      const age = serverTime - sampledAt + now - requestedAt;
+      const sampledAt = parseServerTime(result.sampledAt), serverTime = parseServerTime(result.serverTime), now = Date.now();
+      const age = Math.max(0, serverTime - sampledAt) + Math.max(0, now - requestedAt);
       const valid = result.roomId === roomId && result.coordinateSystem === 'GCJ-02'
         && typeof result.longitude === 'number' && Number.isFinite(result.longitude) && Math.abs(result.longitude) <= 180
         && typeof result.latitude === 'number' && Number.isFinite(result.latitude) && Math.abs(result.latitude) <= 90
         && typeof result.accuracy === 'number' && Number.isFinite(result.accuracy) && result.accuracy > 0 && result.accuracy <= 500;
-      if (result.status !== 'online' || !valid || !Number.isFinite(age) || age < -2000 || age > MAX_FIX_AGE_MS) {
+      if (result.status !== 'online' || !valid || !Number.isFinite(age) || sampledAt - serverTime > MAX_DRIVER_CLOCK_LEAD_MS || age > MAX_FIX_AGE_MS) {
         clearTimeout(expiry); expiry = null;
         error(result.status === 'stopped' ? 'driverStopped' : result.status === 'closed' ? 'driverRoomEnded' : 'driverWaiting');
         return;
