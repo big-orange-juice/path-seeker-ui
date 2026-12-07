@@ -4,7 +4,9 @@ const speech = require('./speech');
 const { diag } = require('./diag');
 const { createSSEStreamParser, parseSSE, createAnswer } = require('../core/sse');
 function sendChat(body, hooks) {
+  const startedAt = Date.now();
   let cancelled = false, task, writes = Promise.resolve(), sentenceIndex = 0, muted = false;
+  let firstTextSeen = false;
   const received = [], paths = [], sentences = [];
   const parser = createSSEStreamParser();
   const active = () => !cancelled && hooks.active();
@@ -47,8 +49,14 @@ function sendChat(body, hooks) {
     if (!active()) return;
     events.forEach(accumulator.accept);
     const answer = accumulator.answer;
+    let firstTextAt;
+    if (!firstTextSeen && answer.content.trim()) {
+      firstTextSeen = true;
+      firstTextAt = Date.now();
+      diag('chat-first-text', { clientMessageId: body.clientMessageId, ms: firstTextAt - startedAt, streaming });
+    }
     if (answer.audioError || answer.error) { muted = true; stopAudio(); }
-    hooks.update(answer, streaming);
+    hooks.update(answer, streaming, firstTextAt);
     if (answer.done || answer.error) wake();
   }
   const promise = (async () => {

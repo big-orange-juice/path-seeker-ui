@@ -113,11 +113,19 @@ module.exports = function createChat() { return {
         { id: clientMessageId, domId: 'm-' + clientMessageId, role: 'user', content: text, sources: [], locations: [], suggestions: [] },
         { id: answerId, domId: 'm-' + answerId, role: 'assistant', content: '正在思考…', pending: true, sources: [], locations: [], suggestions: [], audioPaths: [], audioTexts: [] }
       ) }); this.scroll();
-      const update = fields => {
+      const update = (fields, firstTextAt) => {
         if (!this.valid(seq, user)) return;
         const messages = this.data.messages.slice();
         messages[answerIndex] = Object.assign({}, messages[answerIndex], fields);
-        this.setData({ messages }); this.scroll();
+        if (config.diagnostics && firstTextAt !== undefined) {
+          const setDataAt = Date.now();
+          this.setData({ messages }, () => {
+            if (!this.valid(seq, user)) return;
+            const renderedAt = Date.now();
+            diag('chat-first-text-rendered', { clientMessageId, afterTextMs: renderedAt - firstTextAt, setDataMs: renderedAt - setDataAt });
+          });
+        } else this.setData({ messages });
+        this.scroll();
       };
       const task = sendChat({
         sessionId: id, clientMessageId, message: text, enableAudio: this.data.enableAudio,
@@ -126,8 +134,8 @@ module.exports = function createChat() { return {
         playingChapterId: context.playingChapterId || null, playingTimeSeconds: context.playingTimeSeconds || 0
       }, {
         active: () => this.valid(seq, user),
-        update: (answer, streaming) => {
-          update({ content: answer.content || '正在思考…', nodes: markdownNodes(answer.content), sources: answer.sources, locations: answer.locations, suggestions: answer.suggestions, pending: !answer.done, error: answer.error || answer.audioError, retryText: answer.error ? text : '' });
+        update: (answer, streaming, firstTextAt) => {
+          update({ content: answer.content || '正在思考…', nodes: markdownNodes(answer.content), sources: answer.sources, locations: answer.locations, suggestions: answer.suggestions, pending: !answer.done, error: answer.error || answer.audioError, retryText: answer.error ? text : '' }, firstTextAt);
           if (streaming) this.setData({ transport: 'streaming' });
         },
         files: (path, caption) => {
