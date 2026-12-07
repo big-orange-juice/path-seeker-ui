@@ -31,20 +31,20 @@
           <scroll-view class="map-tools-scroll" scroll-y="true" show-scrollbar="false">
             <view class="map-tools-center">
               <view class="map-tools" aria-label="{{messages.routeTools}}">
-                <button size="mini" class="tool-button" onTap="openContent" aria-label="{{messages.stops}}">☷</button>
-                <button size="mini" class="tool-button" onTap="recenter" aria-label="{{messages.currentLocation}}"><view class="tool-icon focus-icon"><view /></view></button>
-                <button size="mini" class="tool-button {{mapToolsOpen ? 'active' : ''}}" onTap="toggleMapTools" aria-expanded="{{mapToolsOpen}}" aria-label="{{mapToolsOpen ? messages.close : messages.routeTools}}"><text class="tool-glyph">{{mapToolsOpen ? '×' : '⋯'}}</text></button>
+                <button size="mini" class="tool-button" onTap="openContent" aria-label="{{messages.stops}}"><image class="map-tool-icon" src="../../assets/map-tools/list.png" mode="aspectFit" /></button>
+                <button size="mini" class="tool-button" onTap="recenter" aria-label="{{messages.currentLocation}}"><image class="map-tool-icon" src="../../assets/map-tools/locate-fixed.png" mode="aspectFit" /></button>
+                <button size="mini" class="tool-button {{mapToolsOpen ? 'active' : ''}}" onTap="toggleMapTools" aria-expanded="{{mapToolsOpen}}" aria-label="{{mapToolsOpen ? messages.close : messages.routeTools}}"><image class="map-tool-icon" src="{{mapToolsOpen ? '../../assets/map-tools/x.png' : '../../assets/map-tools/ellipsis.png'}}" mode="aspectFit" /></button>
                 <block a:if="{{mapToolsOpen}}">
                   <view class="tool-divider" />
                   <button a:if="{{hasTranslationRoom}}" size="mini" class="tool-button tool-diagnostics" onTap="copyAudioReport" aria-label="复制诊断记录">诊断</button>
-                  <button size="mini" class="tool-button {{showRoute ? 'active' : ''}}" onTap="toggleRoute" aria-label="{{showRoute ? messages.hideRoute : messages.showRoute}}"><view class="tool-icon route-icon"><view /></view></button>
-                  <button size="mini" class="tool-button" onTap="overview" aria-label="{{messages.overview}}"><text class="tool-glyph">⌗</text></button>
-                  <button size="mini" class="tool-button {{following ? 'active' : ''}}" onTap="toggleFollow" disabled="{{!locationEnabled}}" aria-label="{{following ? messages.unfollow : messages.follow}}"><view class="tool-icon nav-icon"><view /></view></button>
-                  <button size="mini" class="tool-button" onTap="zoomIn" aria-label="{{messages.zoomIn}}"><text class="tool-glyph">＋</text></button>
-                  <button size="mini" class="tool-button" onTap="zoomOut" aria-label="{{messages.zoomOut}}"><text class="tool-glyph">−</text></button>
-                  <button size="mini" class="tool-button" onTap="focusNavigationMap" aria-label="3D"><text>3D</text></button>
+                  <button size="mini" class="tool-button {{showRoute ? 'active' : ''}}" onTap="toggleRoute" aria-label="{{showRoute ? messages.hideRoute : messages.showRoute}}"><image class="map-tool-icon" src="../../assets/map-tools/route.png" mode="aspectFit" /></button>
+                  <button size="mini" class="tool-button" onTap="overview" aria-label="{{messages.overview}}"><image class="map-tool-icon" src="../../assets/map-tools/scan.png" mode="aspectFit" /></button>
+                  <button size="mini" class="tool-button {{following ? 'active' : ''}}" onTap="toggleFollow" disabled="{{!locationEnabled}}" aria-label="{{following ? messages.unfollow : messages.follow}}"><image class="map-tool-icon" src="../../assets/map-tools/navigation.png" mode="aspectFit" /></button>
+                  <button size="mini" class="tool-button" onTap="zoomIn" aria-label="{{messages.zoomIn}}"><image class="map-tool-icon" src="../../assets/map-tools/plus.png" mode="aspectFit" /></button>
+                  <button size="mini" class="tool-button" onTap="zoomOut" aria-label="{{messages.zoomOut}}"><image class="map-tool-icon" src="../../assets/map-tools/minus.png" mode="aspectFit" /></button>
+                  <button size="mini" class="tool-button tool-3d" onTap="focusNavigationMap" aria-label="3D"><image class="map-tool-icon" src="../../assets/map-tools/box.png" mode="aspectFit" /><text>3D</text></button>
                   <view class="tool-divider" />
-                  <button size="mini" class="tool-button tool-ask" onTap="ask" aria-label="{{messages.ask}}"><view class="tool-icon chat-icon"><view /></view></button>
+                  <button size="mini" class="tool-button tool-ask" onTap="ask" aria-label="{{messages.ask}}"><image class="map-tool-icon" src="../../assets/map-tools/message-circle.png" mode="aspectFit" /></button>
                 </block>
               </view>
             </view>

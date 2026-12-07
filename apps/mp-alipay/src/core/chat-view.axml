@@ -8,7 +8,10 @@
       <button a:if="{{bargeInSupported}}" size="mini" class="icon-button {{bargeInEnabled ? 'active' : ''}}" onTap="toggleBargeIn"><view class="header-mic-icon"><view class="header-mic-head" /><view class="header-mic-stem" /></view></button><button size="mini" class="icon-button" onTap="toggleExpanded">{{embedded ? (expanded ? '⌄' : '↗') : '↙'}}</button><button size="mini" class="icon-button" onTap="backToTour">×</button>
     </view>
   </view>
-  <view class="context">{{contextTitle}}</view>
+  <view class="context">
+    <text class="chat-context-title">{{contextTitle}}</text>
+    <button size="mini" class="new-session-button" onTap="newSession" disabled="{{loading || busy || recording || transcribing}}">新建会话</button>
+  </view>
   <view a:if="{{error}}" class="chat-banner error">{{error}}</view><view a:elif="{{loading}}" class="chat-banner muted">正在加载历史…</view>
   <view a:if="{{mode === 'voice'}}" class="voice-status"><text class="voice-phase">{{microphoneStarting ? '开启中' : recording ? '收音中' : transcribing ? '正在识别' : busy ? '正在回答' : '就绪'}}</text><text class="voice-hint">{{microphoneStarting ? '正在开启麦克风，再次点击可取消' : recording ? '点击麦克风结束收音并发送' : transcribing ? '识别完成后自动发送' : '点击麦克风开始收音'}}</text></view>
   <view a:if="{{caption}}" class="caption"><text>{{caption}}</text><view class="caption-track"><view class="caption-progress" style="width: {{captionProgress}}%;" /></view></view>
