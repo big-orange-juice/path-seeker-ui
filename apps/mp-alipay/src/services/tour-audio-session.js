@@ -1,5 +1,6 @@
 const auth = require('./auth');
 const http = require('./http');
+const telemetry = require('./telemetry');
 const audio = require('./audio');
 const backgroundListening = require('./background-listening');
 const interruption = require('./audio-interruption');
@@ -10,6 +11,7 @@ const { audibleAt } = require('./tour-audio-timeline');
 const checkpoint = require('./tour-playback-checkpoint');
 let session = null, pending = null, creation = null, generation = 0, foreground = true, timer = null, request = null;
 let lastNativeControl = '', lastAckAt = 0, failure = '', playbackFailure = '';
+let cooldown = null;
 let detachedLifecycle = [];
 let diagnosticUser = '', diagnosticAuthVersion = 0;
 const listeners = new Set();
@@ -37,10 +39,13 @@ function api(owner, endpoint, options = {}) {
   result.abort = () => { aborted = true; if (activeRequest) activeRequest.abort(); };
   return result;
 }
-function snapshot() { const owner = session || pending, state = session && session.state || null, playback = audio.snapshot(); return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state,
+function visitFinished(state) {
+  return !!state && (state.playbackFinished || !!state.visit && [2, 3].includes(state.visit.status));
+}
+function snapshot() { const owner = session || pending, state = session && session.state || null, playback = audio.snapshot(); return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state, visitFinished: visitFinished(state),
   context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId, language: owner.options.language } : null,
   audible: audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
-  canReconnectAfterReturn: !!(owner && owner.canReconnectAfterReturn),
+  canReconnectAfterReturn: !!(owner && owner.canReconnectAfterReturn), retrySeconds: pending && pending.retrySeconds || 0,
   recovering: !!(session && session.recovering), lagSeconds: state && playback.live ? Math.max(0, state.mediaTimeSeconds - playback.time) : 0,
   pausedIntent: !!(owner && owner.pausedIntent), heldIntent: !!(owner && owner.heldIntent), stalled: !!(session && session.stalled), interruption: interruption.snapshot(), error: playbackFailure || owner && owner.controlFailure && owner.controlFailure.message || failure }; }
 function diagnostics() {
@@ -93,7 +98,8 @@ function captureIntent() {
 }
 function revoke(owner) { return api(owner, path(owner.id), { method: 'DELETE' }).catch(() => {}); }
 function invalidSession(owner, error) {
-  if (!owns(owner) || !(error.status === 404 || error.code === 10004)) return false;
+  if (!owns(owner) || !(error.status === 404 || error.code === 10004
+    || error.status === 400 && error.message === '讲解会话已结束，请重新开始')) return false;
   stop('讲解连接已失效，请点击重试重新连接');
   return true;
 }
@@ -107,11 +113,15 @@ function accept(owner, value) {
   if (!owns(owner) || !value || value.sessionId !== owner.id) return false;
   if (owner.state && Number(value.revision) < Number(owner.state.revision)) return false;
   owner.state = value;
+  const waiting = value.schedulerStatus === 'waiting-next-arrival' || value.schedulerStatus === 'waiting-arrival';
+  const reason = waiting && (value.resume && value.resume.reason || value.arrival && value.arrival.status || 'waiting');
+  if (waiting && owner.waiting !== reason) telemetry.record('audio_waiting', { reason });
+  owner.waiting = reason;
   checkpoint.save(owner, audio.snapshot(), true);
   failure = value.error || '';
   checkProgress(owner);
   audio.updateLive({ title: snapshot().audible && snapshot().audible.title || '寻迹 · 城市漫游' });
-  if (value.playbackFinished || ['closed', 'ended', 'expired'].includes(value.status)) { publish(); if (owns(owner)) stop(value.error || ''); return false; }
+  if (visitFinished(value) || ['closed', 'ended', 'expired'].includes(value.status)) { publish(); if (owns(owner)) stop(value.error || ''); return false; }
   publish(); return true;
 }
 function mediaUrl(value) {
@@ -143,7 +153,7 @@ function play(owner) {
       } else if (!value.nativeControl) lastNativeControl = '';
       publish();
     },
-    error(error) { if (owns(owner) && (!owner.reconnecting || audio.snapshot().generation !== owner.reconnectingGeneration)) { playbackFailure = error.message; diag('tour-audio-error', diagnostics()); publish(); } },
+    error(error) { if (owns(owner) && (!owner.reconnecting || audio.snapshot().generation !== owner.reconnectingGeneration)) { playbackFailure = error.message; telemetry.record('player_error', {}, error); diag('tour-audio-error', diagnostics()); publish(); } },
     interrupted() { if (owns(owner) && !owner.heldIntent) control('hold').catch(() => {}); }
   }, { paused: owner.pausedIntent || owner.heldIntent, restoreMediaVolume: owner.options.following && interruption.isIOS() });
   owner.playbackGeneration = audio.snapshot().generation;
@@ -160,7 +170,41 @@ function checkProgress(owner) {
   } else if (now - owner.progressAt >= 20000 && !owner.stalled) {
     owner.stalled = true;
     playbackFailure = '音频连接未开始播放或已卡住，请点击重试；仍无声时请复制诊断记录';
+    telemetry.record('audio_stalled');
     diag('tour-audio-stalled', diagnostics());
+  }
+}
+async function waitForCapacity(owner) {
+  while (cooldown && cooldown.userId === owner.userId && cooldown.until > Date.now()) {
+    if (!current(owner)) throw cancelled();
+    const remaining = cooldown.until - Date.now();
+    owner.retrySeconds = Math.ceil(remaining / 1000);
+    await new Promise((resolve, reject) => {
+      const timerId = setTimeout(resolve, Math.min(1000, remaining));
+      owner.cancelWait = () => { clearTimeout(timerId); reject(cancelled()); };
+      publish();
+    });
+    owner.cancelWait = null;
+  }
+  if (!current(owner)) throw cancelled();
+  owner.retrySeconds = 0;
+  publish();
+}
+async function createSession(owner, options) {
+  for (let attempt = 0; ; attempt++) {
+    if (cooldown && cooldown.userId === owner.userId && cooldown.until > Date.now()) await waitForCapacity(owner);
+    if (!current(owner)) throw cancelled();
+    try { return await api(owner, '/TourAudioSessions', { method: 'POST', data: options }); }
+    catch (error) {
+      if (error.status !== 429 || !current(owner)) throw error;
+      const seconds = error.retryAfter || 6;
+      cooldown = { userId: owner.userId, until: Date.now() + seconds * 1000 };
+      telemetry.record('session_failed', Object.assign({}, options, { reason: 'rate_limited' }), error);
+      if (attempt || seconds > 60) {
+        error.message = options.language === 'en' ? 'Too many requests. Please try again in ' + seconds + 's.' : '连接请求较多，请在' + seconds + '秒后重试';
+        throw error;
+      }
+    }
   }
 }
 async function start(options, { rebuildForRetry = false } = {}) {
@@ -192,7 +236,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
       }
       if (previousCreation) await previousCreation.catch(() => {});
       if (pending !== owner || owner.generation !== generation || owner.userId !== currentUser() || owner.authVersion !== auth.version()) throw cancelled();
-      const result = await api(owner, '/TourAudioSessions', { method: 'POST', data: options });
+      const result = await createSession(owner, options);
       if (!result || !validId(result.sessionId)) throw Error('持续讲解会话返回无效');
       owner.id = result.sessionId;
       if (pending !== owner || owner.generation !== generation || owner.userId !== currentUser() || owner.authVersion !== auth.version()) throw cancelled();
@@ -200,12 +244,17 @@ async function start(options, { rebuildForRetry = false } = {}) {
       if (!owner.state || owner.state.sessionId !== owner.id) throw Error('持续讲解状态返回无效');
       recordDetached('create-success', owner);
       pending = null; session = owner;
+      telemetry.record('session_ready', options);
+      if (visitFinished(owner.state)) { accept(owner, owner.state); return owner.state; }
       checkpoint.save(owner, audio.snapshot(), true);
       if (!rebuildForRetry) play(owner);
       publish(); schedule();
       return owner.state;
     } catch (error) {
       const obsolete = !current(owner);
+      if (!obsolete && !error.cancelled && error.status !== 429) telemetry.record('session_failed', Object.assign({}, options, {
+        reason: error.message === '收听语言与房间订阅不一致，请先切换房间语言' ? 'language_mismatch' : 'create'
+      }), error);
       if (session === owner) { stop(error.message); recordDetached('create-failed', owner, error); publish(); }
       if (owner.id && session !== owner) revoke(owner);
       if (pending === owner) { pending = null; failure = error.message; recordDetached(error.cancelled ? 'create-cancelled' : 'create-failed', owner, error); publish(); }
@@ -231,7 +280,7 @@ function recordIntent(owner, command) {
   if (['pause', 'hold', 'video-hold'].includes(command) && playback.live && playback.item && playback.item.id === owner.id && !(command === 'pause' && playback.nativePaused)) audio.pause();
 }
 function control(command, values = {}, expectedSessionId = '') {
-  if (interruption.blocked() && ['resume', 'release', 'video-resume', 'select', 'preview', 'replay', 'realign', 'reconnect'].includes(command)) return Promise.reject(cancelled());
+  if (interruption.blocked() && ['resume', 'release', 'video-resume', 'select', 'preview', 'replay', 'realign', 'reconnect', 'play-waiting'].includes(command)) return Promise.reject(cancelled());
   const owner = session || pending;
   if (expectedSessionId && (!owner || owner.id !== expectedSessionId)) return Promise.reject(cancelled());
   if (!owner || !current(owner)) return Promise.resolve(null);
@@ -249,11 +298,17 @@ function control(command, values = {}, expectedSessionId = '') {
   const run = async () => {
     if (pending === owner) await owner.promise;
     if (!owns(owner)) throw cancelled();
-    if (interruption.blocked() && ['resume', 'release', 'video-resume', 'select', 'preview', 'replay', 'realign', 'reconnect'].includes(command)) throw cancelled();
+    if (interruption.blocked() && ['resume', 'release', 'video-resume', 'select', 'preview', 'replay', 'realign', 'reconnect', 'play-waiting'].includes(command)) throw cancelled();
+    if (command === 'play-waiting' && (owner.intent !== intent || owner.pausedIntent || owner.heldIntent
+      || !foreground || !owner.options.following || owner.state.streamId !== input.streamId || owner.state.replayableStageId !== input.stageId)) throw cancelled();
     if (command === 'ack' && (owner.reconnecting || audio.snapshot().generation !== playbackGeneration || owner.state.streamId !== input.streamId)) throw cancelled();
     let state;
     try { state = await api(owner, path(owner.id) + '/control', { method: 'POST', data: input }); }
-    catch (error) { if (invalidSession(owner, error)) throw error; throw owns(owner) ? error : cancelled(); }
+    catch (error) {
+      if (owns(owner)) telemetry.record('control_failed', { reason: command }, error);
+      if (invalidSession(owner, error)) throw error;
+      throw owns(owner) ? error : cancelled();
+    }
     if (!owns(owner)) throw cancelled();
     if (owner.controlFailure && (owner.controlFailure.command === command || !['ack', 'preferences'].includes(command))) owner.controlFailure = null;
     accept(owner, state);
@@ -290,7 +345,11 @@ async function refresh() {
       if (validId(state.streamId)) await control('ack', { mediaTimeSeconds: playback.time, streamId: state.streamId });
     }
     return state;
-  } catch (error) { if (!invalidSession(owner, error) && owns(owner) && !error.cancelled) { failure = error.message; publish(); } throw error; }
+  } catch (error) {
+    if (owns(owner)) telemetry.record('poll_failed', {}, error);
+    if (!invalidSession(owner, error) && owns(owner) && !error.cancelled) { failure = error.message; publish(); }
+    throw error;
+  }
   finally { if (request === pendingRequest) request = null; schedule(); }
 }
 function setForeground(value) {
@@ -366,6 +425,7 @@ function stop(error = '', waitForStop = false) {
   if (owner) checkpoint.save(owner, audio.snapshot(), true);
   if (session || pending) recordDetached(pending ? 'create-cancelled' : 'stopped', session || pending, error);
   if (session) session.controls.close();
+  if (pending && pending.cancelWait) pending.cancelWait();
   if (pending) pending.controls.close();
   generation++; session = null; pending = null; failure = error; playbackFailure = ''; lastAckAt = 0; lastNativeControl = '';
   clearTimeout(timer); timer = null;

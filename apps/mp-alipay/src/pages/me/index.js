@@ -2,6 +2,7 @@ const auth = require('../../services/auth');
 const http = require('../../services/http');
 const storage = require('../../services/storage');
 const audio = require('../../services/audio');
+const translation = require('../../services/translation-session');
 const ui = require('../../core/ui');
 const { locales, audioContinuityProbe } = require('../../config');
 Page({
@@ -27,7 +28,35 @@ Page({
   audioProbe() { if (audioContinuityProbe) my.navigateTo({ url: '/pages/audio-probe/index' }); },
   edit() { this.setData({ editing: !this.data.editing }); },
   input(event) { const field = ui.dataset(event).field; if (['nickname', 'country', 'voiceId'].includes(field)) this.setData({ [field]: ui.value(event) }); },
-  locale(event) { const index = Number(ui.value(event)); if (!locales[index]) return; storage.write('locale', locales[index].value); storage.write('tour-locale', locales[index].value); this.setData({ localeIndex: index }); },
+  locale(event) {
+    const index = Number(ui.value(event)); if (!locales[index]) return;
+    const language = locales[index].value;
+    const pages = getCurrentPages(), tour = pages[pages.length - 2];
+    if (tour && tour.switchVisitLanguage && tour.data.visit && tour.data.visit.status === 1) {
+      this.setData({ localeIndex: index });
+      return tour.switchVisitLanguage(language).catch(error => {
+        if (error.cancelled || this.data.localeIndex !== index) return;
+        this.setData({ localeIndex: locales.findIndex(item => item.value === tour.data.locale) });
+        my.showToast({ content: error.message, type: 'none' });
+      });
+    }
+    storage.write('locale', language); storage.write('tour-locale', language);
+    this.setData({ localeIndex: index });
+    translation.applyPreference(language).catch(error => {
+      if (error.cancelled || this.data.localeIndex !== index) return;
+      if (error.message === '每个房间最多同时收听三种语言') {
+        const confirmed = translation.snapshot().language;
+        const previous = locales.findIndex(item => item.value === (confirmed === 'zh-CN' ? 'zh' : confirmed));
+        if (previous >= 0 && storage.read('locale') === language) {
+          storage.write('locale', locales[previous].value); storage.write('tour-locale', locales[previous].value);
+          this.setData({ localeIndex: previous });
+        }
+        my.showToast({ content: error.message, type: 'none' });
+        return;
+      }
+      my.showToast({ content: '房间语言同步失败，返回导览后将重试', type: 'none' });
+    });
+  },
   saveVoice() { if (!this.data.user.userId || this.data.user.userId !== ui.userId()) return; storage.write(storage.scoped(this.data.user.userId, 'voice'), this.data.voiceId.trim()); my.showToast({ content: '音色设置已保存', type: 'success' }); },
   async save() {
     if (this.data.busy || this.data.loading || !this.data.profile.id) return;

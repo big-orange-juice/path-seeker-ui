@@ -1,0 +1,137 @@
+const auth = require('../services/auth');
+const http = require('../services/http');
+const storage = require('../services/storage');
+const visits = require('../services/visits');
+const audio = require('../services/audio');
+const sessions = require('../services/tour-audio-session');
+const translation = require('../services/translation-session');
+const postcards = require('../services/postcards');
+const tour = require('./tour');
+
+// 目录按语言列出不同路线。重新打开时，用本机进行中记录找到原路线，再向服务端核实行程。
+function restoreCards(cards, user) {
+  const selected = storage.read(storage.scoped(user, 'route'));
+  const active = visits.list().find(v => v.status === 1 && v.familyCode && v.destinationId && v.routeId === selected);
+  if (!active || cards.some(card => card.id === selected)
+    || cards.filter(card => card.familyCode === active.familyCode && card.destinationId === active.destinationId).length !== 1) return cards;
+  return cards.map(card => card.familyCode === active.familyCode && card.destinationId === active.destinationId
+    ? { ...card, id: active.routeId, localizedId: card.id, activeVisitId: active.visitId } : card);
+}
+
+function expiredCard(cards, id, visit) {
+  const card = cards && cards.find(item => item.id === id && item.localizedId);
+  if (!card || visit && visit.status === 1 && card.activeVisitId === visit.visitId) return null;
+  card.id = card.localizedId;
+  delete card.localizedId;
+  delete card.activeVisitId;
+  return card;
+}
+
+async function prepare(route, locale, stops, unavailable) {
+  const [detail, catalog] = await Promise.all([
+    http.request(http.query('/ClientCatalog/Route', { routeId: route.id, locale, forVisit: true })),
+    http.post('/ClientCatalog/Catalog', { locale, destinationId: '', scene: 'rickshaw' })
+  ]);
+  const target = detail && detail.route;
+  if (!target || target.id !== route.id || target.locale !== locale || target.familyCode !== route.familyCode
+    || target.destinationId !== route.destinationId || !Array.isArray(detail.stops) || detail.stops.length !== stops.length)
+    throw Error(unavailable);
+  const ordered = tour.sorted(detail.stops);
+  const experiences = [];
+  ordered.forEach((stop, index) => {
+    const old = stops[index];
+    if (typeof stop.id !== 'string' || stop.id !== old.id || stop.placeId !== old.placeId || stop.order !== old.order) throw Error(unavailable);
+    if (old.experience) experiences.push(old.experience);
+    stop.images = (stop.images || []).filter(image => image && image.url);
+    stop.displayOrder = String(index + 1).padStart(2, '0');
+  });
+  postcards.decorate(detail, experiences);
+  const cards = (catalog.routes || []).filter(card => card.locale === locale);
+  const siblings = cards.filter(card => card.id === route.id || route.familyCode && card.familyCode === route.familyCode
+    && card.destinationId === route.destinationId);
+  if (siblings.length !== 1) throw Error(unavailable);
+  return { detail, ordered, cards, sibling: siblings[0] };
+}
+
+function switchLanguage(page, locale) {
+  const previous = page._languageSwitch;
+  if (previous && previous.locale === locale) return previous.promise;
+  if (!previous && locale === page.data.locale) return Promise.resolve();
+  if (page.data.busy || page.data.loading && !previous || page._asking || page._serverExtraRequest || page.data.videoItem)
+    return Promise.reject(Error('请在当前操作结束后切换语言'));
+  const operation = { locale };
+  page._languageSwitch = operation;
+  page.setData({ loading: true });
+  const { route, visit } = page.data;
+  const version = auth.version(), rev = page._rev, room = translation.snapshot().room;
+  const valid = () => page._rev === rev && auth.version() === version && auth.current() && auth.current().userId === page._user
+    && page.data.visit && page.data.visit.status === 1 && page.data.visit.visitId === visit.visitId
+    && page.data.route && page.data.route.id === route.id;
+  const check = () => {
+    const current = translation.snapshot().room;
+    if (!valid() || (room && room.roomId) !== (current && current.roomId)) throw Object.assign(Error('游览已变更'), { cancelled: true });
+  };
+  operation.promise = (async () => {
+    // 已发出的订阅写入按顺序完成。在准备内容期间被更新的选择直接丢弃。
+    if (previous) await previous.promise.catch(() => {});
+    check();
+    if (page._languageSwitch !== operation || page.data.locale === locale) return;
+    const { detail, ordered, cards, sibling } = await prepare(route, locale, page.data.stops, page.data.messages.routeUnavailable);
+    check();
+    if (page._languageSwitch !== operation) return;
+    const stream = sessions.snapshot(), audible = stream.audible, local = audio.snapshot();
+    const paused = !!(page._userPaused || stream.pausedIntent || page.data.paused);
+    // 播放器在等车夫定位或播实时翻译时也处于 playing，不能把地图选中站当成正在讲解的站。
+    const pending = page._languageResume;
+    const carried = pending && page.serverAudioEnabled() && pending.key === page.serverAudioKey() && pending.stageId;
+    const playing = !paused && (carried || local.owner === 'tour' && local.playing);
+    const stage = stream.active ? audible && audible.kind === 'route' && audible.stageId
+      : carried || playing && page.data.stop && page.data.stop.id;
+    const index = ordered.findIndex(stop => stop.id === (stage || page.data.stop && page.data.stop.id));
+    if (index < 0 || stage && !tour.narrations(ordered[index], locale).some(n => (n.chapters || []).some(c => c.audioUrl)))
+      throw Error(page.data.messages.noNarration);
+    if (room && !room.isHost && !['closed','draining'].includes(room.status)) {
+      await translation.applyPreference(locale);
+      check();
+    }
+    const current = page.data.visit;
+    page.saveCheckpoint();
+    if (sessions.active()) sessions.stop();
+    audio.stop('tour');
+    page._userPaused = paused;
+    page._serverFailedKey = '';
+    page._languageResume = null;
+    page._roomResume = null;
+    page._detail = detail;
+    page._heldVisit = { visit: current, route: detail.route };
+    page._routes = cards.map(card => card === sibling && card.id !== route.id
+      ? { ...card, id: route.id, localizedId: card.id, activeVisitId: visit.visitId } : card);
+    page.applyLocale(locale);
+    page.setData({ route: detail.route, stops: ordered, search: '', error: '',
+      sequence: page.data.sequence.map(item => ({ ...item, name: ordered[item.index]?.name || item.name })),
+      'map.markers': page.data.map.markers.map(marker => ordered[marker.id - 1] ? { ...marker, title: ordered[marker.id - 1].name } : marker) });
+    page.filterRoutes();
+    page.showStop(index, page.data.browsing);
+    if (paused) page.setData({ paused: true });
+    storage.write('locale', locale);
+    storage.write('tour-locale', locale);
+    storage.write(storage.scoped(page._user, 'route'), route.id);
+    visits.remember(current, detail.route);
+    if (page.data.tourStage === 'navigation' && playing && stage && !(current.completedStageIds || []).includes(stage)) {
+      if (page.serverAudioEnabled()) page._languageResume = { key: page.serverAudioKey(), stageId: stage };
+      else if (!stream.active) page._pendingPlayback = { key: page.contextKey(), automatic: false };
+    }
+  })().finally(() => {
+    if (page._languageSwitch !== operation) return;
+    page._languageSwitch = null;
+    if (page._rev !== rev) return;
+    page.setData({ loading: false });
+    if (valid()) {
+      page.flushFinished();
+      page.startNextSequence();
+    }
+  });
+  return operation.promise;
+}
+
+module.exports = { switchLanguage, restoreCards, expiredCard };

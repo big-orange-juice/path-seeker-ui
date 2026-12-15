@@ -29,6 +29,34 @@ function setup(context, initial = account()) {
   return { fixture, session, handlers, sockets, emit, ready, join };
 }
 
+test('background during a language switch restores the latest personal choice', async context => {
+  const { fixture, session, join } = setup(context);
+  join();
+  const oldChange = session.applyPreference('ja').catch(error => error);
+  session.suspend();
+  fixture.requests[0].ok();
+  await oldChange;
+  const pending = session.resume();
+  assert.equal(fixture.requests[1].options.data.targetLanguage, 'ja');
+  fixture.requests[1].ok(room);
+  await pending;
+});
+
+test('changing language after rejoin but before subscription.ready keeps the latest language', async context => {
+  const { fixture, session, join, ready } = setup(context);
+  join(); session.suspend();
+  const pending = session.resume();
+  fixture.requests[0].ok(room); await pending;
+  const change = session.applyPreference('fr');
+  ready();
+  await tick();
+  const switched = fixture.requests.find(item => item.options.data?.targetLanguage === 'fr');
+  assert.ok(switched);
+  switched.ok(null); await change;
+  assert.equal(session.snapshot().language, 'fr');
+  assert.equal(fixture.storage.get(cacheKey).language, 'fr');
+});
+
 test('background and foreground rejoin the cached room once and wait for subscription acknowledgement', async context => {
   const { fixture, session, sockets, join, ready } = setup(context);
   join(); session.setFollowing(false); session.togglePause();
@@ -51,6 +79,98 @@ test('background and foreground rejoin the cached room once and wait for subscri
   assert.equal(session.snapshot().reconnecting, false);
   assert.equal(session.snapshot().paused, true);
   assert.equal(session.snapshot().following, false);
+});
+
+test('a delayed confirmation of an earlier selection cannot overwrite a newer choice', async context => {
+  const { fixture, session, emit, join } = setup(context);
+  join();
+  const first = session.applyPreference('ja');
+  const last = session.applyPreference('fr');
+  fixture.requests[0].ok();
+  await assert.rejects(first, error => error.cancelled);
+  await tick();
+  fixture.requests[1].ok(); await last;
+  emit({ type: 'subscription.changed', targetLanguage: 'ja', subscriptionVersion: 2, payload: { room } });
+  assert.equal(session.snapshot().language, 'fr');
+  assert.equal(fixture.storage.get(cacheKey).language, 'fr');
+  emit({ type: 'subscription.changed', targetLanguage: 'fr', subscriptionVersion: 3, payload: { room } });
+  assert.equal(session.snapshot().language, 'fr');
+  emit({ type: 'subscription.changed', targetLanguage: 'ja', subscriptionVersion: 2, payload: { room } });
+  assert.equal(session.snapshot().language, 'fr');
+  assert.equal(fixture.storage.get(cacheKey).language, 'fr');
+});
+
+test('the live room confirmation recovers a lost HTTP response for the same language', async context => {
+  const { fixture, session, emit, join } = setup(context);
+  join();
+  const changing = session.applyPreference('fr');
+  emit({ type: 'subscription.changed', targetLanguage: 'fr', subscriptionVersion: 2, payload: { room } });
+  fixture.requests[0].reject({ errorMessage: 'response lost' });
+  await changing;
+  assert.equal(session.snapshot().language, 'fr');
+  assert.equal(fixture.storage.get(cacheKey).language, 'fr');
+  assert.equal(session.syncLanguage(room.roomId, 'fr'), null);
+});
+
+test('a failed subscription cannot be acknowledged by another language or a stale version', async context => {
+  const { fixture, session, emit, join } = setup(context);
+  join();
+  const changing = session.applyPreference('fr');
+  emit({ type: 'subscription.changed', targetLanguage: 'ja', subscriptionVersion: 3, payload: { room } });
+  emit({ type: 'subscription.changed', targetLanguage: 'fr', subscriptionVersion: 2, payload: { room } });
+  fixture.requests[0].reject({ errorMessage: 'response lost' });
+  await assert.rejects(changing, /response lost/);
+  assert.notEqual(session.snapshot().language, 'fr');
+});
+
+test('all tour languages remain consistent across personal subscription changes', async context => {
+  const { fixture, session, emit, join } = setup(context);
+  join();
+  const languages = ['zh', 'en', 'ja', 'ko', 'fr', 'es', 'ru', 'yue'];
+  let version = 1;
+  for (const language of languages) {
+    const expected = language === 'zh' ? 'zh-CN' : language;
+    const pending = session.applyPreference(language);
+    const request = fixture.requests.at(-1);
+    assert.equal(request.options.data.targetLanguage, expected);
+    const confirmation = { type: 'subscription.changed', targetLanguage: expected, subscriptionVersion: ++version, payload: { room } };
+    if (version % 2) emit(confirmation);
+    request.ok(null);
+    await pending;
+    if (!(version % 2)) emit(confirmation);
+    assert.equal(session.snapshot().language, expected);
+    assert.equal(fixture.storage.get(cacheKey).language, expected);
+    assert.equal(session.syncLanguage(room.roomId, language), null);
+  }
+  assert.equal(fixture.requests.length, languages.length);
+});
+
+test('late language success cannot repopulate the recovery cache after logout', async context => {
+  const { fixture, session, join } = setup(context);
+  join();
+  const pending = session.applyPreference('ja');
+  fixture.auth.logout();
+  fixture.requests[0].ok();
+  await assert.rejects(pending, error => error.cancelled);
+  assert.equal(session.snapshot().room, null);
+  assert.equal(fixture.storage.has(cacheKey), false);
+});
+
+test('language capacity rejection keeps the last confirmed choice in settings and recovery', async context => {
+  const { fixture, session, join } = setup(context);
+  join();
+  const settings = fixture.page('me');
+  const index = settings.data.locales.findIndex(item => item.value === 'fr');
+  let notice;
+  fixture.my.showToast = options => { notice = options.content; };
+  settings.locale({ detail: { value: index } });
+  fixture.requests[0].options.success({ status: 400, data: { code: 10001, message: '每个房间最多同时收听三种语言' } });
+  await tick();
+  assert.match(notice, /三种语言/);
+  assert.equal(session.snapshot().language, 'en');
+  assert.equal(settings.data.locales[settings.data.localeIndex].value, 'en');
+  assert.equal(fixture.load('services/storage').read('locale'), 'en');
+  assert.equal(fixture.storage.get(cacheKey).language, 'en');
 });
 
 test('cold launch restores only the same account and endpoint, without caching tokens or audio', async context => {

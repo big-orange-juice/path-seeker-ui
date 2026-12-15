@@ -76,6 +76,7 @@ function connect(room, hooks) {
     if (!active()) return;
     try {
       const event = JSON.parse(message.data);
+      if ((event.type === 'subscription.ready' || event.type === 'subscription.changed') && event.subscriptionVersion < cursor.version) return;
       if (!cursor.accept(event)) return;
       const payload = event.payload || {};
       if (event.type === 'pong') lastPong = Date.now();

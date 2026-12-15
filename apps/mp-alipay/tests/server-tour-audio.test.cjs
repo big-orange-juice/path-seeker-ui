@@ -51,6 +51,169 @@ function setup(context, realRoom = false, following = false, realLocation = fals
   return { fixture, manager, page, service, translation, room, start, reply, state: () => state, assignments: () => assignments };
 }
 
+test('a throttled creation counts down and retries once despite repeated taps', async context => {
+  const { fixture, page, service, state } = setup(context, true, true);
+  page.startNextSequence();
+  fixture.requests[0].options.success({ status: 429, headers: { 'Retry-After': '1' }, data: 'Too Many Requests' });
+  await tick();
+  assert.equal(service.snapshot().retrySeconds, 1);
+  assert.match(page.data.followStatus, /1秒后自动重试/);
+  page.retryAudio(); page.retryAudio(); page.startNextSequence();
+  assert.equal(fixture.requests.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(fixture.requests.length, 2);
+  fixture.requests[1].ok({ sessionId: 'session-1', mediaUrl: '/TourAudioSessions/session-1/media.mp3?ticket=secret', state: state() });
+  await tick();
+  assert.equal(service.snapshot().sessionId, 'session-1');
+  assert.equal(service.snapshot().retrySeconds, 0);
+});
+
+test('a second throttle ends the automatic retry and shows when to try again', async context => {
+  const { fixture, page, service } = setup(context, true, true);
+  page.startNextSequence();
+  const limited = { status: 429, headers: { 'RETRY-AFTER': '1' } };
+  fixture.requests[0].options.success(limited);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  fixture.requests[1].options.success(limited);
+  await tick();
+  assert.equal(service.active(), false);
+  assert.match(page.data.audioError, /1秒后重试/);
+  page.startNextSequence();
+  assert.equal(fixture.requests.length, 2);
+});
+
+test('leaving during the retry countdown cancels creation and does not revive the old room', async context => {
+  const { fixture, page, service } = setup(context, true, true);
+  page.startNextSequence();
+  fixture.requests[0].options.success({ status: 429, header: { 'retry-after': '1' } });
+  await tick();
+  assert.equal(service.snapshot().retrySeconds, 1);
+  service.stop();
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(service.active(), false);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test('an expired session reported as HTTP 400 releases the stale player', async context => {
+  const { start, service, fixture } = setup(context, true, true);
+  await start();
+  const refresh = service.refresh();
+  fixture.requests.at(-1).options.success({ status: 400, data: { message: '讲解会话已结束，请重新开始' } });
+  await assert.rejects(refresh);
+  assert.equal(service.active(), false);
+});
+
+test('waiting English listener can replay once without rebuilding the stream or turning off following', async context => {
+  const { fixture, page, service, start, reply, assignments } = setup(context, true, true);
+  await start();
+  page.setData({ locale: 'en' });
+  const waiting = service.refresh();
+  reply(fixture.requests.at(-1), { schedulerStatus: 'waiting-next-arrival', replayableStageId: stageIds[0], resume: { reason: 'insufficient-time' } });
+  await waiting;
+  assert.equal(page.data.replayableStageId, stageIds[0]);
+  assert.match(page.data.followStatus, /next stop/);
+  assert.equal(page.data.followCopy.replay, 'Listen now');
+  const event = { currentTarget: { dataset: { stageId: stageIds[0] } } };
+  const first = page.playWaiting(event);
+  page.playWaiting(event);
+  await tick();
+  const requests = fixture.requests.filter(request => request.options.data && request.options.data.command === 'play-waiting');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.data.stageId, stageIds[0]);
+  assert.equal(requests[0].options.data.streamId, 'stream-1');
+  reply(requests[0], { schedulerStatus: 'route-playing', replayableStageId: null, stageId: stageIds[0], itemId: 'chapter0' });
+  await first;
+  assert.equal(page.data.replayableStageId, '');
+  assert.equal(page.data.driverManaged, true);
+  assert.equal(assignments(), 1);
+  const count = fixture.requests.length;
+  await page.playWaiting(event);
+  assert.equal(fixture.requests.length, count);
+});
+
+for (const platform of ['iOS', 'Android']) {
+  test(platform + ' waits for personal room language before starting English narration', async context => {
+    const { fixture, translation, page } = setup(context, true, true);
+    fixture.my.getSystemInfoSync = () => ({ platform });
+    const room = { roomId, code: '12345678', status: 'waiting', isHost: false };
+    translation.attach(room, 'zh-CN');
+    page.setData({ locale: 'en' });
+    page.startNextSequence();
+    page.startNextSequence();
+    assert.equal(fixture.requests.length, 1);
+    const subscription = fixture.requests[0];
+    assert.ok(subscription.options.url.endsWith('/TranslationRooms/' + roomId + '/subscription'));
+    assert.equal(subscription.options.data.targetLanguage, 'en');
+    subscription.ok(null); await tick();
+    assert.equal(translation.snapshot().language, 'en');
+    assert.equal(fixture.load('services/room-recovery').read().language, 'en');
+    assert.equal(fixture.requests[1].options.data.language, 'en');
+    assert.match(fixture.requests[1].options.url, /TourAudioSessions$/);
+  });
+}
+
+test('settings updates only the visitor subscription, persisted language survives rejoin', async context => {
+  const { fixture, translation } = setup(context, true, true);
+  const room = { roomId, code: '12345678', status: 'waiting', isHost: false };
+  translation.attach(room, 'zh-CN');
+  const settings = fixture.page('me');
+  settings.locale({ detail: { value: settings.data.locales.findIndex(item => item.value === 'en') } });
+  assert.equal(fixture.requests[0].options.data.targetLanguage, 'en');
+  assert.equal(translation.snapshot().language, 'zh-CN');
+  fixture.requests[0].ok(); await tick();
+  assert.equal(translation.snapshot().language, 'en');
+  translation.suspend();
+  const resumed = translation.resume();
+  assert.equal(fixture.requests[1].options.data.targetLanguage, 'en');
+  fixture.requests[1].ok(room);
+  await resumed;
+  assert.equal(translation.snapshot().language, 'en');
+});
+
+test('a failed language change blocks media creation until manual retry succeeds', async context => {
+  const { fixture, translation, page } = setup(context, true, true);
+  page.setData({ locale: 'en' });
+  page.startNextSequence();
+  fixture.requests[0].reject({ errorMessage: 'offline' }); await tick();
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(translation.snapshot().language, 'zh-CN');
+  page.retryAudio(); await tick();
+  assert.equal(fixture.requests[1].options.data.targetLanguage, 'en');
+  fixture.requests[1].ok(); await tick();
+  assert.equal(fixture.requests[2].options.data.language, 'en');
+});
+
+test('stale server subscription triggers one repair, then surfaces a persistent error', async context => {
+  const { fixture, page } = setup(context, true, true);
+  const mismatch = { status: 400, data: { code: 10001, message: '收听语言与房间订阅不一致，请先切换房间语言' } };
+  page.startNextSequence();
+  fixture.requests[0].options.success(mismatch); await tick();
+  assert.equal(fixture.requests[1].options.data.targetLanguage, 'zh-CN');
+  fixture.requests[1].ok(null); await tick();
+  fixture.requests[2].options.success(mismatch); await tick();
+  assert.equal(fixture.requests.length, 3);
+  assert.equal(page.data.audioError, mismatch.data.message);
+});
+
+test('rapid language changes serialize server writes and discard obsolete responses after leave', async context => {
+  const { fixture, translation } = setup(context, true, true);
+  const english = translation.syncLanguage(roomId, 'en');
+  assert.equal(english, translation.syncLanguage(roomId, 'en'));
+  const japanese = translation.syncLanguage(roomId, 'ja');
+  const latest = translation.syncLanguage(roomId, 'zh');
+  const outdated = Promise.allSettled([english, japanese]);
+  assert.equal(fixture.requests.length, 1);
+  fixture.requests[0].ok(); await tick();
+  assert.equal(fixture.requests[1].options.data.targetLanguage, 'zh-CN');
+  fixture.requests[1].ok(); await latest;
+  assert.ok((await outdated).every(result => result.reason.cancelled));
+  const leaving = translation.syncLanguage(roomId, 'en');
+  const left = translation.leave();
+  fixture.requests[2].ok(); fixture.requests[3].ok(); await left;
+  await assert.rejects(leaving, error => error.cancelled);
+  assert.equal(translation.snapshot().room, null);
+});
+
 test('normal navigation creates one continuous media session and excludes local arrival/completion writes', async context => {
   const { fixture, page, service, start, assignments } = setup(context);
   await start();
@@ -129,6 +292,30 @@ test('confirmed final audio disables following, leaves only the visitor room and
   assert.ok(!fixture.requests.some(request => /\/(close|end)$/.test(request.options.url)));
   page.startNextSequence(); page.syncDriverFollowing(); await tick();
   assert.equal(fixture.requests.filter(request => request.options.url.endsWith('/TourAudioSessions') && request.options.method === 'POST').length, 1);
+});
+
+test('an ended visit returned at creation leaves without starting the media player', async context => {
+  const { fixture, page, service, translation, state, assignments } = setup(context, true, true);
+  page.startNextSequence();
+  fixture.requests[0].ok({ sessionId: 'session-1', mediaUrl: '/TourAudioSessions/session-1/media.mp3',
+    state: { ...state(), visit: { ...state().visit, status: 3 } } });
+  await tick();
+  assert.equal(assignments(), 0);
+  assert.equal(service.active(), false);
+  assert.equal(translation.snapshot().room, null);
+  assert.equal(fixture.requests.filter(r => r.options.url.endsWith('/leave')).length, 1);
+});
+
+test('expiring only the audio session does not remove the visitor or lose progress', async context => {
+  const { fixture, page, service, translation, start, reply } = setup(context, true, true);
+  await start();
+  const pending = service.refresh();
+  reply(fixture.requests[1], { status: 'expired' });
+  await pending; await tick();
+  assert.equal(page.data.visit.visitId, visitId);
+  assert.equal(page.data.visit.status, 1);
+  assert.equal(translation.snapshot().room.roomId, roomId);
+  assert.ok(!fixture.requests.some(r => r.options.url.endsWith('/leave')));
 });
 
 test('server emission of final audio does not leave the room before playback confirmation', async context => {

@@ -3,6 +3,7 @@ const rooms = require('./translation-room');
 const tourAudio = require('./tour-audio-session');
 const interruption = require('./audio-interruption');
 const recovery = require('./room-recovery');
+const telemetry = require('./telemetry');
 const { createQuestions } = require('./room-questions');
 const { RoomTextFeed } = require('../shared/translation-room');
 const { localizeRoomNotice, roomLocale, roomMessages } = require('../shared/translation-room-messages');
@@ -11,6 +12,7 @@ const feed = new RoomTextFeed();
 const empty = (language = 'zh-CN') => ({ language, room: null, source: '', translated: '', feed: [], questions: [], questionRecording: false, questionUploading: false, questionPlaying: false, questionError: '', speaking: false, paused: false, audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false, following: true, reconnecting: false, audioReceived: false, audioError: '', disconnected: false, notice: '', error: '' });
 let state = empty(), connection = null, userId = '', userVersion = 0, version = 0;
 let foreground = true, desired = null, retryTimer = null, retryCount = 0, pendingJoin = null, recoveryEnabled = false;
+let languageChange = null, awaitingLanguage = '';
 const pendingTranslations = new Set();
 function usesDoubaoTranslation(source, target) {
   const normalize = value => typeof value === 'string' ? /^zh/i.test(value) ? 'zh' : value : '';
@@ -20,7 +22,9 @@ function usesDoubaoTranslation(source, target) {
 }
 function remember() {
   if (!recoveryEnabled) return;
-  const saved = recovery.write(state.room, state.language, state.paused, state.following);
+  const language = languageChange ? languageChange.target
+    : state.reconnecting && desired ? desired.language : state.language;
+  const saved = recovery.write(state.room, language, state.paused, state.following);
   if (saved) desired = saved;
 }
 function cancelRecovery() {
@@ -30,6 +34,7 @@ function cancelRecovery() {
 }
 function forget() { recoveryEnabled = false; desired = null; retryCount = 0; cancelRecovery(); recovery.remove(userId || (auth.current() || {}).userId); }
 function finishRoom(room = state.room) {
+  languageChange = null;
   const previous = connection; connection = null; version++;
   state = Object.assign({}, state, { room: Object.assign({}, room, { status: 'closed' }), following: false,
     disconnected: true, reconnecting: false, speaking: false, audioPlaying: false, audioPending: false,
@@ -112,7 +117,51 @@ function driverRoomAvailable(value) {
 const questions = createQuestions({ state: () => state, update, connection: () => connection });
 function setLanguage(language) { update({ language: roomLocale(language) }); }
 function prepareEntry(language) { if (!state.room) setLanguage(language); }
+function syncLanguage(roomId, language, force = false) {
+  if (!state.room || state.room.roomId !== roomId || state.room.isHost || ['closed', 'draining'].includes(state.room.status)) return null;
+  const target = roomLocale(language);
+  const previous = languageChange;
+  if (previous && previous.target === target) return previous.promise;
+  if (!previous && !force && state.language === target) return null;
+  const operation = { target, version, account: auth.version() };
+  const current = () => languageChange === operation && operation.version === version && operation.account === auth.version()
+    && state.room && state.room.roomId === roomId && !['closed', 'draining'].includes(state.room.status);
+  languageChange = operation;
+  remember();
+  operation.promise = (async () => {
+    try {
+      if (previous) await previous.promise.catch(() => {});
+      if (!current()) throw Object.assign(Error('订阅已变更'), { cancelled: true });
+      telemetry.record('language_sync', { roomId, language: target, roomLanguage: state.language, reason: force ? 'repair' : 'preference' });
+      operation.sent = true;
+      try {
+        await rooms.api('/' + roomId + '/subscription', { targetLanguage: target });
+      } catch (error) {
+        if (!operation.acknowledged || error.status || error.cancelled || !error.cause) throw error;
+      }
+      if (!current()) throw Object.assign(Error('订阅已变更'), { cancelled: true });
+      awaitingLanguage = operation.acknowledged ? '' : target;
+      pendingTranslations.clear();
+      feed.clear();
+      update({ language: target, translated: '', feed: [], translationPending: false, audioError: '', error: '' });
+      remember();
+      telemetry.record('language_ready', { roomId, language: target, roomLanguage: target });
+    } catch (error) {
+      if (!current()) throw Object.assign(Error('订阅已变更'), { cancelled: true });
+      languageChange = null;
+      const saved = recovery.write(state.room, state.language, state.paused, state.following);
+      if (saved) desired = saved;
+      const reason = error.message === '每个房间最多同时收听三种语言' ? 'language_capacity' : 'subscription';
+      telemetry.record('language_failed', { roomId, language: target, roomLanguage: state.language, reason }, error);
+      throw error;
+    } finally {
+      if (languageChange === operation) languageChange = null;
+    }
+  })();
+  return operation.promise;
+}
 function disconnect(preserveRecovery = false) {
+  languageChange = null; awaitingLanguage = '';
   if (!preserveRecovery) forget();
   cancelRecovery();
   version++;
@@ -121,6 +170,23 @@ function disconnect(preserveRecovery = false) {
   if (previous) previous.close(true);
   pendingTranslations.clear();
   if (state.room) update({ openingJoinedRoom: false, disconnected: true, reconnecting: !!desired, speaking: false, audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false });
+}
+async function applyPreference(language) {
+  if (!state.room || state.room.isHost) return;
+  const target = roomLocale(language);
+  if (state.reconnecting && desired && !connection) {
+    if (target !== state.language) tourAudio.stop();
+    desired = Object.assign({}, desired, { language: target });
+    recovery.write(state.room, target, state.paused, state.following);
+    if (pendingJoin) {
+      cancelRecovery();
+      if (foreground) await resume();
+    }
+    return;
+  }
+  await syncLanguage(state.room.roomId, target);
+  const audioState = tourAudio.snapshot();
+  if (audioState.context && roomLocale(audioState.context.language) !== target && state.language === target) tourAudio.stop();
 }
 function reset(preserveLanguage = false) {
   state = empty(preserveLanguage ? state.language : 'zh-CN');
@@ -136,7 +202,17 @@ function event(message) {
     values.room = payload.room; values.notice = '已加入，等待下一段讲解'; values.disconnected = false; values.reconnecting = false; values.openingJoinedRoom = false;
     values.inputDraining = !!(payload.room && payload.room.inputDraining);
     retryCount = 0;
-    if (payload.room && !payload.room.isHost && message.targetLanguage) values.language = roomLocale(message.targetLanguage);
+    if (payload.room && !payload.room.isHost && message.targetLanguage) {
+      const confirmed = roomLocale(message.targetLanguage);
+      if (languageChange) {
+        if (languageChange.sent && message.type === 'subscription.changed') {
+          languageChange.acknowledged = confirmed === languageChange.target;
+        }
+      } else if (!awaitingLanguage || awaitingLanguage === confirmed) {
+        awaitingLanguage = '';
+        values.language = confirmed;
+      }
+    }
   }
   if (message.type === 'room.snapshot' || message.type === 'room.members.changed') { values.room = payload; values.inputDraining = !!payload.inputDraining; }
   const segment = (message.epochId || '') + ':' + (message.sequence || 0);
@@ -195,7 +271,7 @@ function attach(room, language, restored = null) {
     const next = rooms.connect(room, {
       open: () => { if (current === version && !restored) update({ disconnected: false, openingJoinedRoom: false }); },
       event: message => { if (current === version) event(message); },
-      error: error => { if (current === version) update({ error: error.message }); },
+      error: error => { if (current === version) { telemetry.record('room_error', { roomId: room.roomId }, error); update({ error: error.message }); } },
       playback: value => { if (current === version) update({ audioPlaying: value.playing, audioPending: value.pending === undefined ? !!value.requested : value.pending }); },
       playbackError: error => { if (current === version) update({ audioPlaying: false, audioError: '译音播放失败：' + error.message }); },
       interrupted: () => { if (current === version) { update({ paused: true, audioPending: false, audioPlaying: false, notice: '其他内容正在播放，回到房间可恢复收听' }); remember(); } },
@@ -252,10 +328,10 @@ function suspend({ preserveConnection = false } = {}) {
 }
 function setFollowing(value) { if (state.following === !!value) return; update({ following: !!value }); remember(); }
 tourAudio.subscribe(value => {
-  if (!value.state || !value.state.playbackFinished || !state.room || state.room.isHost || state.room.roomId !== value.roomId) return;
+  if (!value.visitFinished || !state.room || state.room.isHost || state.room.roomId !== value.roomId) return;
   const current = version, roomId = state.room.roomId;
   Promise.resolve().then(() => {
-    if (current !== version || !state.room || state.room.roomId !== roomId) return;
+    if (current !== version || !state.room || state.room.roomId !== roomId || tourAudio.active()) return;
     setFollowing(false);
     leave();
   });
@@ -269,5 +345,5 @@ interruption.subscribe((value, event) => {
   update({ paused: continuous ? state.paused : true, audioPlaying: false, audioPending: false, notice: '其他内容正在播放，回到房间可恢复收听' });
   remember();
 });
-module.exports = { snapshot, subscribe, driverRoomAvailable, attach, event, prepareEntry, setLanguage, disconnect, startSpeaking, togglePause, end, changeLanguage, leave, suspend, resume, recoverRoom, setFollowing, yieldToTour,
+module.exports = { snapshot, subscribe, driverRoomAvailable, attach, event, prepareEntry, setLanguage, syncLanguage, applyPreference, disconnect, startSpeaking, togglePause, end, changeLanguage, leave, suspend, resume, recoverRoom, setFollowing, yieldToTour,
   startQuestion: questions.start, stopQuestion: () => questions.stop(), cancelQuestion: () => questions.stop(true), listenQuestions: questions.listen, stopQuestions: questions.stopPlayback };

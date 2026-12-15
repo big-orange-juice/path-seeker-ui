@@ -2,6 +2,8 @@ const config = require('../config');
 const { createUtf8Decoder } = require('../core/utf8');
 const { diag } = require('./diag');
 let authHooks = null;
+let failureListener;
+function onFailure(listener) { failureListener = listener; }
 function configureAuth(hooks) { authHooks = hooks; }
 function raw(path, options = {}) {
   let task;
@@ -79,6 +81,14 @@ function raw(path, options = {}) {
   return promise;
 }
 function decode(response, text = false) {
+  if (response.status === 429) {
+    const headers = response.headers || response.header || {};
+    const key = Object.keys(headers).find(name => name.toLowerCase() === 'retry-after');
+    const seconds = Number(headers[key]);
+    const retryAfter = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 0;
+    const body = response.data;
+    throw Object.assign(Error(body && body.message || '请求过于频繁，请稍后再试'), { status: 429, code: body && body.code, retryAfter });
+  }
   let body = response.data;
   if (typeof body === 'string' && (!text || /^\s*\{/.test(body))) { try { body = JSON.parse(body); } catch (_) { if (!text) throw Error('服务返回了无法识别的数据'); } }
   if (response.status < 200 || response.status >= 300 || (body && body.code !== undefined && body.code !== 0)) {
@@ -109,6 +119,9 @@ function request(path, options = {}) {
     }
   };
   const promise = run();
+  if (failureListener) promise.catch(error => {
+    if (!cancelled && !options.public && (!authHooks || version === authHooks.version())) failureListener(path, error);
+  });
   promise.abort = () => { cancelled = true; if (active) active.abort(); };
   promise.streamOpen = () => !!(active && active.streamOpen && active.streamOpen());
   promise.finishStream = () => { if (active && active.finishStream) active.finishStream(); };
@@ -118,4 +131,4 @@ function post(path, data, options = {}) { return request(path, Object.assign({},
 function query(path, params) {
   return path + '?' + Object.keys(params).filter(k => params[k] !== null && params[k] !== undefined).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(String(params[k]))).join('&');
 }
-module.exports = { request, post, raw, decode, query, configureAuth };
+module.exports = { request, post, raw, decode, query, configureAuth, onFailure };

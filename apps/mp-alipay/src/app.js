@@ -6,9 +6,20 @@ const tourAudio = require('./services/tour-audio-session');
 const translation = require('./services/translation-session');
 const location = require('./services/location');
 const invitation = require('./services/room-invitation');
+const telemetry = require('./services/telemetry');
 App({
   globalData: { chatContext: null, selectedRoute: '', foreground: true },
-  onLaunch(options = {}) { this._coldStart = true; this.globalData.roomInvitation = invitation.entry(options.query); auth.restore(); location.reportCapabilities(); },
+  onLaunch(options = {}) {
+    this._coldStart = true; this.globalData.roomInvitation = invitation.entry(options.query); auth.restore();
+    telemetry.init(() => {
+      const room = translation.snapshot(), audioState = tourAudio.snapshot(), state = audioState.state || {};
+      return Object.assign({}, audioState.context, { roomId: room.room && room.room.roomId, roomLanguage: room.language,
+        sessionId: audioState.sessionId, stageId: state.stageId, scheduler: state.schedulerStatus, arrival: state.arrival && state.arrival.status });
+    });
+    location.reportCapabilities();
+  },
+  onError(error) { telemetry.record('runtime_error', {}, error); },
+  onUnhandledRejection(event) { telemetry.record('unhandled_rejection', {}, event && event.reason); },
   onShow(options = {}) {
     backgroundListening.setForeground(true);
     interruption.setForeground(true);
@@ -26,6 +37,7 @@ App({
     } else translation.resume();
   },
   onHide() {
+    telemetry.flush();
     interruption.setForeground(false);
     this.globalData.foreground = false; backgroundListening.setForeground(false); location.setForeground(false);
     this.globalData.backgroundAudio = audio.snapshot();
