@@ -53,6 +53,21 @@ async function prepare(route, locale, stops, unavailable) {
   return { detail, ordered, cards, sibling: siblings[0] };
 }
 
+function playbackTarget(page, ordered, locale) {
+  const stream = sessions.snapshot(), local = audio.snapshot();
+  const paused = !!(page._userPaused || stream.pausedIntent || page.data.paused);
+  // 等车夫定位或播实时翻译时播放器也在运行，不能把地图选中站当成正在讲解的站。
+  const pending = page._languageResume;
+  const carried = pending && page.serverAudioEnabled() && pending.key === page.serverAudioKey() && pending.stageId;
+  const playing = !paused && (carried || local.owner === 'tour' && local.playing);
+  const selected = page.data.stop && page.data.stop.id;
+  const stage = stream.active ? stream.audible && stream.audible.kind === 'route' && stream.audible.stageId
+    : carried || playing && selected;
+  const index = ordered.findIndex(stop => stop.id === (stage || selected));
+  const available = index >= 0 && (!stage || tour.narrations(ordered[index], locale).some(n => (n.chapters || []).some(c => c.audioUrl)));
+  return { stream, paused, playing, stage, index, available };
+}
+
 function switchLanguage(page, locale) {
   const previous = page._languageSwitch;
   if (previous && previous.locale === locale) return previous.promise;
@@ -79,21 +94,15 @@ function switchLanguage(page, locale) {
     const { detail, ordered, cards, sibling } = await prepare(route, locale, page.data.stops, page.data.messages.routeUnavailable);
     check();
     if (page._languageSwitch !== operation) return;
-    const stream = sessions.snapshot(), audible = stream.audible, local = audio.snapshot();
-    const paused = !!(page._userPaused || stream.pausedIntent || page.data.paused);
-    // 播放器在等车夫定位或播实时翻译时也处于 playing，不能把地图选中站当成正在讲解的站。
-    const pending = page._languageResume;
-    const carried = pending && page.serverAudioEnabled() && pending.key === page.serverAudioKey() && pending.stageId;
-    const playing = !paused && (carried || local.owner === 'tour' && local.playing);
-    const stage = stream.active ? audible && audible.kind === 'route' && audible.stageId
-      : carried || playing && page.data.stop && page.data.stop.id;
-    const index = ordered.findIndex(stop => stop.id === (stage || page.data.stop && page.data.stop.id));
-    if (index < 0 || stage && !tour.narrations(ordered[index], locale).some(n => (n.chapters || []).some(c => c.audioUrl)))
-      throw Error(page.data.messages.noNarration);
+    let target = playbackTarget(page, ordered, locale);
+    if (!target.available) throw Error(page.data.messages.noNarration);
     if (room && !room.isHost && !['closed','draining'].includes(room.status)) {
-      await translation.applyPreference(locale);
+      // 订阅等待期间可能到站、进入静音或被用户暂停。停掉旧流前再读取一次实际播放状态。
+      await translation.applyPreference(locale, { deferAudioStop: true });
       check();
+      if (sessions.active()) target = playbackTarget(page, ordered, locale);
     }
+    const { stream, paused, playing, stage, index, available } = target;
     const current = page.data.visit;
     page.saveCheckpoint();
     if (sessions.active()) sessions.stop();
@@ -111,13 +120,13 @@ function switchLanguage(page, locale) {
       sequence: page.data.sequence.map(item => ({ ...item, name: ordered[item.index]?.name || item.name })),
       'map.markers': page.data.map.markers.map(marker => ordered[marker.id - 1] ? { ...marker, title: ordered[marker.id - 1].name } : marker) });
     page.filterRoutes();
-    page.showStop(index, page.data.browsing);
+    page.showStop(index >= 0 ? index : page.data.stopIndex, page.data.browsing);
     if (paused) page.setData({ paused: true });
     storage.write('locale', locale);
     storage.write('tour-locale', locale);
     storage.write(storage.scoped(page._user, 'route'), route.id);
     visits.remember(current, detail.route);
-    if (page.data.tourStage === 'navigation' && playing && stage && !(current.completedStageIds || []).includes(stage)) {
+    if (page.data.tourStage === 'navigation' && available && playing && stage && !(current.completedStageIds || []).includes(stage)) {
       if (page.serverAudioEnabled()) page._languageResume = { key: page.serverAudioKey(), stageId: stage };
       else if (!stream.active) page._pendingPlayback = { key: page.contextKey(), automatic: false };
     }

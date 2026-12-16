@@ -59,7 +59,21 @@ async function setup(t, follow = false, waiting = false) {
     req('/ClientCatalog/Catalog').ok({ routes: [card(locale)] });
     await tick();
   };
-  return { h, p, me, storage, change, prepare, req, audio, tr, service, stream, visit };
+  const nextStream = () => {
+    const requests = h.requests.filter(r => r.options.url.endsWith('/TourAudioSessions'));
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].options.data.language, 'en');
+    assert.equal(requests[1].options.data.following, true);
+    return requests[1];
+  };
+  const refreshStream = async values => {
+    const refresh = service.refresh();
+    const request = h.requests.at(-1);
+    assert.ok(request.options.url.endsWith('/TourAudioSessions/1'));
+    request.ok({ ...service.snapshot().state, revision: 2, ...values });
+    await refresh;
+  };
+  return { h, p, me, storage, change, prepare, req, audio, tr, service, stream, visit, nextStream, refreshStream };
 }
 
 test('mid-tour language change keeps the visit and plays the same stop in the new language', async t => {
@@ -228,4 +242,90 @@ test('rapid preferences use the last selection and preserve manual pause', async
   assert.equal(audio.snapshot().playing, false);
   p.togglePlay();
   assert.equal(audio.snapshot().item.id, 'ja1');
+});
+
+test('arrival during a language subscription resumes the newly audible stop', async t => {
+  const { p, change, prepare, req, service, visit, nextStream, refreshStream } = await setup(t, true);
+  p.onHide();
+  const switching = change('en');
+  await prepare('en');
+  const subscription = req('/subscription');
+  await refreshStream({ stageId: ids[2], itemId: 'zh2',
+    timeline: [{ start: 0, end: 40, kind: 'route', stageId: ids[2], itemId: 'zh2', itemStart: 0, duration: 40 }],
+    visit: { ...visit, currentStageId: ids[2], visitedStageIds: ids, completedStageIds: ids.slice(0, 2) } });
+  assert.equal(service.snapshot().audible.stageId, ids[2]);
+  subscription.ok();
+  await switching; await tick();
+  assert.equal(nextStream().options.data.startStageId, ids[2]);
+  assert.equal(p.data.stop.id, ids[2]);
+  assert.equal(p.data.visit.currentStageId, ids[2]);
+});
+
+test('switching while waiting picks up a stop that starts before subscription acknowledgement', async t => {
+  const { p, change, prepare, req, service, nextStream, refreshStream } = await setup(t, true, true);
+  p.onHide();
+  const switching = change('en');
+  await prepare('en');
+  const subscription = req('/subscription');
+  await refreshStream({ stageId: ids[1], itemId: 'zh1', schedulerStatus: 'playing' });
+  assert.equal(service.snapshot().audible.stageId, ids[1]);
+  subscription.ok();
+  await switching; await tick();
+  assert.equal(nextStream().options.data.startStageId, ids[1]);
+});
+
+for (const kind of ['room', 'silence']) test('a switch into ' + kind + ' during subscription does not replay the previous stop', async t => {
+  const { p, change, prepare, req, nextStream, refreshStream } = await setup(t, true);
+  p.onHide();
+  const switching = change('en');
+  await prepare('en');
+  await refreshStream({ timeline: [{ start: 0, end: 15, kind, itemStart: 0, duration: 15 }] });
+  req('/subscription').ok();
+  await switching; await tick();
+  assert.equal(nextStream().options.data.startStageId, null);
+});
+
+test('a lock screen pause during subscription keeps the replacement stream paused', async t => {
+  const { h, p, change, prepare, req, service, audio, stream, nextStream } = await setup(t, true);
+  p.onHide();
+  const switching = change('en');
+  await prepare('en');
+  h.my.getBackgroundAudioManager().emit('Pause');
+  await tick();
+  assert.equal(service.snapshot().pausedIntent, true);
+  req('/subscription').ok();
+  await switching; await tick();
+  const create = nextStream();
+  assert.equal(create.options.data.paused, true);
+  create.ok(stream('2', 'en')); await tick();
+  assert.equal(service.snapshot().pausedIntent, true);
+  assert.equal(audio.snapshot().playing, false);
+});
+
+test('a listener can cycle through all eight languages in one followed visit', async t => {
+  const { h, p, change, prepare, req, service, tr, stream, storage } = await setup(t, true);
+  p.onHide();
+  let id = 1;
+  for (const locale of ['en', 'ja', 'ko', 'fr', 'es', 'ru', 'yue', 'zh']) {
+    const switching = change(locale);
+    await prepare(locale);
+    const sub = req('/subscription'), target = locale === 'zh' ? 'zh-CN' : locale;
+    assert.equal(sub.options.data.targetLanguage, target);
+    sub.ok(); await switching; await tick();
+    const creates = h.requests.filter(r => r.options.url.endsWith('/TourAudioSessions'));
+    const create = creates.at(-1);
+    assert.equal(creates.length, ++id);
+    const data = create.options.data;
+    assert.deepEqual([data.roomId, data.visitId, data.routeId, data.following, data.startStageId, data.language],
+      [roomId, visitId, routeId, true, ids[1], locale]);
+    create.ok(stream(String(id), locale)); await tick();
+    assert.equal(service.snapshot().context.language, locale);
+    assert.equal(tr.snapshot().language, target);
+    assert.equal(storage.read('locale'), locale);
+    assert.equal(p.data.stop.name, locale + '1');
+    assert.equal(p.data.playing, true);
+  }
+  p.onShow(); await tick();
+  assert.equal(p.data.tourStage, 'navigation');
+  assert.ok(!h.requests.some(r => /leave|join|RouteVisit/.test(r.options.url)));
 });

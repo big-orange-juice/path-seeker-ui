@@ -171,11 +171,11 @@ function disconnect(preserveRecovery = false) {
   pendingTranslations.clear();
   if (state.room) update({ openingJoinedRoom: false, disconnected: true, reconnecting: !!desired, speaking: false, audioPlaying: false, audioPending: false, inputDraining: false, translationPending: false });
 }
-async function applyPreference(language) {
+async function applyPreference(language, { deferAudioStop = false } = {}) {
   if (!state.room || state.room.isHost) return;
   const target = roomLocale(language);
   if (state.reconnecting && desired && !connection) {
-    if (target !== state.language) tourAudio.stop();
+    if (!deferAudioStop && target !== state.language) tourAudio.stop();
     desired = Object.assign({}, desired, { language: target });
     recovery.write(state.room, target, state.paused, state.following);
     if (pendingJoin) {
@@ -185,6 +185,7 @@ async function applyPreference(language) {
     return;
   }
   await syncLanguage(state.room.roomId, target);
+  if (deferAudioStop) return;
   const audioState = tourAudio.snapshot();
   if (audioState.context && roomLocale(audioState.context.language) !== target && state.language === target) tourAudio.stop();
 }
