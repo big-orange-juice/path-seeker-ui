@@ -50,7 +50,7 @@ async function prepare(route, locale, stops, unavailable) {
   const siblings = cards.filter(card => card.id === route.id || route.familyCode && card.familyCode === route.familyCode
     && card.destinationId === route.destinationId);
   if (siblings.length !== 1) throw Error(unavailable);
-  return { detail, ordered, cards, sibling: siblings[0] };
+  return { detail, ordered, cards, sibling: siblings[0], destinations: catalog.destinations || [] };
 }
 
 function resumeKey(page) {
@@ -58,16 +58,23 @@ function resumeKey(page) {
   return ['ready', 'room-reconnecting'].includes(readiness.code) ? page.serverAudioKey() : '';
 }
 
+function startingStage(stream, time) {
+  const { state, context, audible } = stream;
+  if (!state || !context || !context.startStageId || context.startStageId !== state.stageId
+    || state.roomAudioPlaying || state.held || state.paused || state.preview || stream.heldIntent || stream.recovering) return '';
+  if (state.status === 'ready' && !state.streamId && !audible) return state.stageId;
+  // 播放器先收到静音帧时，只沿用明确请求且尚未听到首帧的站点。中途静音或车夫讲话不回播。
+  if (audible?.kind !== 'silence' || !['decoding', 'route-playing'].includes(state.schedulerStatus)) return '';
+  const first = (state.timeline || []).find(span => span.kind !== 'silence');
+  return !first || first.kind === 'route' && first.stageId === state.stageId && first.start > time ? state.stageId : '';
+}
+
 function playbackTarget(page, ordered, locale) {
   const stream = sessions.snapshot(), local = audio.snapshot();
   const paused = !!(page._userPaused || stream.pausedIntent || page.data.paused);
   // 等车夫定位或播实时翻译时播放器也在运行，不能把地图选中站当成正在讲解的站。
   const pending = page._languageResume;
-  const state = stream.state;
-  // 会话已创建但首段音频尚未返回时，只接续请求中明确指定的站点。
-  const starting = state && state.status === 'ready' && !state.streamId && !stream.audible
-    && !state.roomAudioPlaying && !state.held && !state.paused && !state.preview
-    && stream.context && stream.context.startStageId === state.stageId && state.stageId;
+  const starting = startingStage(stream, local.time);
   const carried = starting || pending && pending.key === resumeKey(page) && pending.stageId;
   const playing = !paused && (carried || local.owner === 'tour' && local.playing);
   const selected = page.data.stop && page.data.stop.id;
@@ -108,7 +115,7 @@ function switchLanguage(page, locale) {
     if (previous) await previous.promise.catch(() => {});
     check();
     if (page._languageSwitch !== operation || page.data.locale === locale) return;
-    const { detail, ordered, cards, sibling } = await prepare(route, locale, page.data.stops, page.data.messages.routeUnavailable);
+    const { detail, ordered, cards, sibling, destinations } = await prepare(route, locale, page.data.stops, page.data.messages.routeUnavailable);
     check();
     if (page._languageSwitch !== operation) return;
     let target = playbackTarget(page, ordered, locale);
@@ -118,7 +125,7 @@ function switchLanguage(page, locale) {
       check();
       if (page._languageSwitch !== operation) return;
       target = playbackTarget(page, ordered, locale);
-      if (needsTimeline(target)) throw Error(page.data.followCopy.checking);
+      if (needsTimeline(target)) throw Error(page.data.followCopy.positionUnavailable);
     }
     if (!target.available) throw Error(page.data.messages.noNarration);
     if (room && !room.isHost && !['closed','draining'].includes(room.status)) {
@@ -152,9 +159,18 @@ function switchLanguage(page, locale) {
     page._routes = cards.map(card => card === sibling && card.id !== route.id
       ? { ...card, id: route.id, localizedId: card.id, activeVisitId: visit.visitId } : card);
     page.applyLocale(locale);
+    const { allDestinations, currentLocation } = page.data.messages;
+    const previousDestination = page.data.destinations[page.data.destinationIndex];
+    const choices = [{ id: '', name: allDestinations }, ...destinations];
+    const destination = destinations.find(item => item.id === detail.route.destinationId);
     page.setData({ route: detail.route, stops: ordered, search: '', error: '',
+      destinations: choices, destinationName: destination?.name || '',
+      destinationIndex: Math.max(0, choices.findIndex(item => item.id === previousDestination?.id)),
       sequence: page.data.sequence.map(item => ({ ...item, name: ordered[item.index]?.name || item.name })),
-      'map.markers': page.data.map.markers.map(marker => ordered[marker.id - 1] ? { ...marker, title: ordered[marker.id - 1].name } : marker) });
+      'map.markers': page.data.map.markers.map(marker => {
+        if (marker.id === 0) return { ...marker, title: currentLocation, label: { ...marker.label, content: currentLocation } };
+        return ordered[marker.id - 1] ? { ...marker, title: ordered[marker.id - 1].name } : marker;
+      }) });
     page.filterRoutes();
     page.showStop(index >= 0 ? index : page.data.stopIndex, page.data.browsing);
     if (paused) page.setData({ paused: true });

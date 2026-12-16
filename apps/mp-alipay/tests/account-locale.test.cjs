@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { harness, tick, session, userId } = require('./harness.cjs');
 
 test('Alipay navigation and room selectors share all eight languages', () => {
@@ -13,6 +15,32 @@ test('Alipay navigation and room selectors share all eight languages', () => {
     assert.deepEqual(Object.keys(dictionary).sort(), Object.keys(baseline).sort());
     assert.notEqual(dictionary.driverRoomRequired, baseline.driverRoomRequired);
     assert.notEqual(h.load('core/arrival-messages')(locale).locationNetwork, h.load('core/arrival-messages')('zh').locationNetwork);
+  }
+});
+
+test('My and the tour player use the selected language for all eight choices', () => {
+  const h = harness(), tour = h.page('tour'), me = h.page('me');
+  const template = name => fs.readFileSync(path.resolve(__dirname, '../dist/pages/' + name + '/index.axml'), 'utf8');
+  const player = template('tour'), settings = template('me');
+  assert.match(player, /onTap="me">{{messages\.me}}/);
+  assert.match(player, /a:if="{{audioLag > 5}}"[^>]*>{{audioLagText}}/);
+  assert.doesNotMatch(player, /我的|后台播放|播放缓冲约|讲解尚未连接|重新连接|复制诊断记录/);
+  assert.match(settings, /{{messages\.language}}/);
+  const follow = h.load('core/follow-audio'), profile = h.load('core/me-messages');
+  for (const { value } of h.load('config').locales) {
+    tour.applyLocale(value);
+    me.applyLocale(value);
+    assert.equal(me.data.locales[me.data.localeIndex].value, value);
+    assert.equal(tour.data.messages.me, me.data.messages.me);
+    for (const [dictionary, baseline] of [[tour.data.followCopy, follow.copy('zh')], [me.data.messages, profile('zh')]]) {
+      assert.deepEqual(Object.keys(dictionary).sort(), Object.keys(baseline).sort());
+      for (const [key, message] of Object.entries(dictionary)) assert.ok(message, value + '.' + key);
+    }
+    if (value !== 'zh') {
+      assert.notEqual(tour.data.followCopy.route, follow.copy('zh').route);
+      assert.notEqual(me.data.messages.language, profile('zh').language);
+    }
+    assert.match(tour.data.followCopy.buffer, /\{seconds\}/);
   }
 });
 

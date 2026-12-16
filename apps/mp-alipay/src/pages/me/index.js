@@ -19,10 +19,16 @@ Page({
     this.load();
   },
   applyLocale(locale) {
+    if (this._unloaded) return;
     const localeIndex = Math.max(0, locales.findIndex(item => item.value === locale));
     const messages = meMessages(locales[localeIndex].value);
     this.setData({ localeIndex, messages });
-    if (this._visible && my.setNavigationBar) my.setNavigationBar({ title: (['zh', 'yue'].includes(locale) ? '寻迹' : 'Path Seeker') + ' · ' + messages.me });
+    const brand = locale === 'zh' ? '寻迹' : locale === 'yue' ? '尋迹' : 'Path Seeker';
+    if (this._visible && my.setNavigationBar) my.setNavigationBar({ title: brand + ' · ' + messages.me });
+  },
+  onUnload() {
+    this._visible = false;
+    this._unloaded = true;
   },
   onHide() {
     this._visible = false;
@@ -63,7 +69,7 @@ Page({
         if (!error.cancelled && this._selection === selection)
           my.showToast({ content: error.message === capacityMessage ? previousMessages.languageLimit : error.message, type: 'none' });
       } finally {
-        if (this._selection === selection) {
+        if (!this._unloaded && this._selection === selection) {
           this.applyLocale(tour.data.locale);
           this.setData({ switching: false });
         }

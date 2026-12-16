@@ -485,6 +485,55 @@ test('My keeps the live timeline current and waits for a pending update before s
   assert.equal(p.data.stop.id, ids[2]);
 });
 
+test('immediately returning from My keeps the tour title and resumes the same stop only once', async t => {
+  const { h, p, me, change, prepare, req, nextStream, stream, service } = await setup(t, true);
+  const titles = [];
+  h.my.setNavigationBar = options => titles.push(options.title);
+  p.onHide(); me.onShow(); await tick();
+  const switching = change('en');
+  me.onUnload();
+  h.my.pages = [p];
+  p.onShow();
+  await prepare('en');
+  req('/subscription').ok(); await switching; await tick();
+  const create = nextStream();
+  assert.equal(create.options.data.startStageId, ids[1]);
+  create.ok(stream('2', 'en'));
+  req('/AppUser/Profile').ok({ nickname: 'Late response' });
+  await tick();
+  assert.equal(titles.at(-1), 'Path Seeker · Tour');
+  assert.equal(me.data.profile.nickname, undefined);
+  assert.equal(service.snapshot().context.language, 'en');
+  assert.equal(p.data.playingStopId, ids[1]);
+  assert.equal(p.data.playing, true);
+});
+
+test('an unresolved timeline never replaces a playing session with a guess', async t => {
+  const { h, p, me, change, prepare, tr, storage, service, audio, refreshStream } = await setup(t, true);
+  const timeline = [{ start: 0, end: 5, kind: 'route', stageId: ids[1], itemStart: 0, duration: 25 }];
+  await refreshStream({ timeline });
+  const manager = h.my.getBackgroundAudioManager();
+  p.onHide();
+  manager.currentTime = 16;
+  manager.emit('TimeUpdate');
+  let notice;
+  h.my.showToast = options => { notice = options.content; };
+  const switching = change('en');
+  await prepare('en');
+  const poll = h.requests.at(-1);
+  assert.ok(poll.options.url.endsWith('/TourAudioSessions/1'));
+  poll.ok({ ...service.snapshot().state, revision: 3, timeline });
+  await switching;
+  assert.match(notice, /重试/);
+  assert.equal(me.data.switching, false);
+  assert.equal(p.data.loading, false);
+  assert.equal(storage.read('locale'), 'zh');
+  assert.equal(tr.snapshot().language, 'zh-CN');
+  assert.equal(service.snapshot().sessionId, '1');
+  assert.equal(audio.snapshot().playing, true);
+  assert.ok(!h.requests.some(r => r.options.url.endsWith('/subscription')));
+});
+
 test('switching again during initial buffered silence retains the requested stop, before its first frame is heard', async t => {
   const { h, p, change, prepare, req, stream, nextStream } = await setup(t, true);
   p.onHide();
