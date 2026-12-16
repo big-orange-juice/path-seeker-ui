@@ -143,7 +143,7 @@ test('following switches only the current listener and starts the new stream at 
   assert.equal(p.data.messages.me, 'Me');
   assert.equal(p.data.followCopy.background, 'Background playback');
   assert.equal(p.data.followStatus, 'Playing commentary');
-  assert.equal(p.data.audioLagText, 'Audio buffer ≈ 12 s');
+  assert.equal(p.data.audioLagText, 'Playback delay ≈ 12 s');
   assert.equal(p.data.playing, true);
   assert.equal(h.requests.some(r => /leave|join|RouteVisit/.test(r.options.url)), false);
 });
@@ -433,6 +433,28 @@ test('rapid preferences use the last selection and preserve manual pause', async
   assert.equal(audio.snapshot().playing, false);
   p.togglePlay();
   assert.equal(audio.snapshot().item.id, 'ja1');
+});
+
+test('a language switch during buffered old audio keeps the catch-up target and drops the old local checkpoint', async t => {
+  const { h, p, change, prepare, req, service, nextStream, refreshStream } = await setup(t, true);
+  const timeline = [{ start: 0, end: 10, kind: 'route', stageId: ids[1], itemId: 'zh1',
+    itemStart: 0, duration: 40, contentKey: 'chapter-key' }];
+  const saved = () => [...h.storage.keys()].some(key => key.includes('tour-audio-checkpoint'));
+  await refreshStream({ timeline });
+  assert.equal(saved(), true);
+  const switching = change('en');
+  await prepare('en');
+  const subscription = req('/subscription');
+  await refreshStream({ revision: 3, stageId: ids[2], itemId: 'zh2', catchUpAtSeconds: 10,
+    queue: [{ stageId: ids[1], status: 'skipped' }, { stageId: ids[2], status: 'playing' }],
+    timeline: [...timeline, { start: 10, end: 15, kind: 'route', stageId: ids[2], itemId: 'zh2', itemStart: 0, duration: 40 }] });
+  assert.equal(service.snapshot().audible.superseded, true);
+  assert.equal(saved(), false);
+  subscription.ok();
+  await switching; await tick();
+  assert.equal(nextStream().options.data.startStageId, ids[2]);
+  assert.equal(p.data.stop.id, ids[2]);
+  assert.equal(saved(), false);
 });
 
 test('arrival during a language subscription resumes the newly audible stop', async t => {

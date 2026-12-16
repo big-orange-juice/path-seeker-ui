@@ -58,24 +58,26 @@ function diagnostics() {
   const value = snapshot(), state = value.state, playback = audio.snapshot();
   const playing = session && playback.live && playback.item && playback.item.id === session.id && playback.playing && !playback.failed && playback.time > 0;
   const phase = value.active && interruption.blocked() ? 'interrupted' : value.creating ? 'creating' : value.recovering ? 'recovering' : value.error ? 'failed' : value.pausedIntent ? 'paused' : value.heldIntent ? 'held' : value.active ? (playing ? 'playing' : 'connecting') : 'idle';
-  return { version: 'tour-audio-ios-rebuild-20261129', capturedAt: new Date().toISOString(),
+  return { version: 'tour-audio-catchup-20261217', capturedAt: new Date().toISOString(),
     active: value.active, creating: value.creating, foreground, sessionId: value.sessionId, roomId: value.roomId,
     phase, error: safeError(value.error), interruption: value.interruption,
     stalled: value.stalled, hasPlaybackError: !!playbackFailure,
     lagSeconds: value.lagSeconds, audible: value.audible, recovering: value.recovering,
     recoveryAttempts: session && session.recoveryAttempts || 0,
-    lifecycle: detachedLifecycle.slice(),
+    player: { owner: playback.owner, live: playback.live, playing: playback.playing, requested: playback.requested,
+      failed: playback.failed, nativePaused: playback.nativePaused, nativeControl: playback.nativeControl, time: playback.time, duration: playback.duration,
+      connectionVersion: session && session.connectionVersion || 0, startup: session && session.startup ? { ...session.startup } : null },
     nativeError: playback.lastError ? { code: playback.lastError.code, at: playback.lastError.at, message: safeError(playback.lastError.message) } : null,
     server: state ? { status: state.status, streamId: state.streamId, stageId: state.stageId, itemId: state.itemId,
+      startup: state.transport && state.transport.startup || null, catchUpAtSeconds: state.catchUpAtSeconds,
       paused: state.paused, held: state.held, roomAudioPlaying: state.roomAudioPlaying,
       sentBytes: state.sentBytes, mediaTimeSeconds: state.mediaTimeSeconds, driverSampledAt: state.driverSampledAt,
       itemTimeSeconds: state.itemTimeSeconds, itemDurationSeconds: state.itemDurationSeconds, hasError: !!state.error,
-      schedulerStatus: state.schedulerStatus || '', arrival: state.arrival || null, stageTimings: state.stageTimings || [],
+      schedulerStatus: state.schedulerStatus || '', resume: state.resume || null, arrival: state.arrival || null, stageTimings: state.stageTimings || [],
       transport: state.transport || null,
       completedStageIds: state.visit && state.visit.completedStageIds || [],
       queue: (state.queue || []).slice(-12).map(item => ({ stageId: item.stageId, status: item.status })) } : null,
-    player: { owner: playback.owner, live: playback.live, playing: playback.playing, requested: playback.requested,
-      failed: playback.failed, nativePaused: playback.nativePaused, nativeControl: playback.nativeControl, time: playback.time, duration: playback.duration } };
+    lifecycle: detachedLifecycle.slice() };
 }
 function safeError(error) {
   return String(error && error.message || error || '').replace(/https?:\/\/[^\s]+/gi, '[media-url]').replace(/(?:Authorization:\s*)?Bearer\s+\S+/gi, '[credential]').replace(/(?:ticket|accessToken|refreshToken|token)\s*[=:]\s*[^\s&,]+/gi, '[credential]').slice(0, 240);
@@ -126,7 +128,9 @@ function accept(owner, value) {
   checkpoint.save(owner, audio.snapshot(), true);
   failure = value.error || '';
   checkProgress(owner);
-  audio.updateLive({ title: snapshot().audible && snapshot().audible.title || '寻迹 · 城市漫游' });
+  const audible = snapshot().audible;
+  recordRouteProgress(owner, audible);
+  audio.updateLive({ title: audible && audible.title || '寻迹 · 城市漫游' });
   if (visitFinished(value) || ['closed', 'ended', 'expired'].includes(value.status)) { publish(); if (owns(owner)) stop(value.error || ''); return false; }
   publish(); return true;
 }
@@ -136,6 +140,16 @@ function mediaUrl(value) {
   if (!/^https:\/\//i.test(result)) throw Error('持续讲解需要 HTTPS 音频地址');
   return result;
 }
+function recordRouteProgress(owner, span) {
+  const timing = owner.startup;
+  if (!timing || timing.progressMs == null || timing.routeProgressMs != null || !span || span.kind !== 'route'
+    || !Array.isArray(owner.state.timeline)) return;
+  const playback = audio.snapshot();
+  if (!playback.playing || !(playback.time > 0)) return;
+  // 仅代表播放器进度首次落入讲解时间段。时间轴依赖状态轮询，无法据此断定扬声器出声时刻。
+  timing.routeProgressMs = Math.max(0, Date.now() - owner.sourceAt);
+  timing.routeStageId = span.stageId;
+}
 function play(owner) {
   if (!owns(owner) || interruption.blocked() || owner.state.playbackFinished) return;
   const previous = audio.snapshot();
@@ -144,14 +158,28 @@ function play(owner) {
   owner.previousStreamId = owner.playbackGeneration === undefined ? '' : owner.state.streamId;
   owner.stalled = false; owner.progressAt = Date.now(); owner.mediaTime = 0;
   owner.connectionVersion = (owner.connectionVersion || 0) + 1;
+  owner.startup = null;
   lastNativeControl = '';
   audio.playLive('tour', { id: owner.id, url: owner.url + '&connection=' + Date.now() + '-' + owner.connectionVersion, title: owner.state && owner.state.itemTitle || '寻迹 · 城市漫游' }, {
+    liveEvent(name, time) {
+      if (!owns(owner)) return;
+      if (name === 'source') {
+        owner.sourceAt = Date.now();
+        owner.startup = { sourceAt: new Date(owner.sourceAt).toISOString() };
+        return;
+      }
+      const timing = owner.startup, key = name + 'Ms';
+      if (!timing || timing[key] != null) return;
+      timing[key] = Math.max(0, Date.now() - owner.sourceAt);
+      if (name === 'progress') timing.firstTimeSeconds = time;
+    },
     change(value) {
       if (!owns(owner)) return;
       checkpoint.save(owner, value);
       if (value.playing && !value.failed && value.time > 0 && !owner.stalled) playbackFailure = '';
       checkProgress(owner);
       const audible = snapshot().audible;
+      recordRouteProgress(owner, audible);
       if (audible && audible.title) audio.updateLive({ title: audible.title });
       if (value.nativeControl && value.nativeControl !== lastNativeControl) {
         lastNativeControl = value.nativeControl;
@@ -167,13 +195,19 @@ function play(owner) {
 }
 function checkProgress(owner) {
   const playback = audio.snapshot(), now = Date.now();
-  if (!foreground || owner.reconnecting || !playback.live || !playback.item || playback.item.id !== owner.id
-    || !playback.requested || playback.failed || owner.state.paused || owner.state.held) { owner.progressAt = now; return; }
-  if (Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
+  if (!foreground || owner.reconnecting || owner.pausedIntent || owner.heldIntent || interruption.blocked()
+    || playback.nativePaused || playback.failed || owner.state.paused || owner.state.held
+    || !backgroundListening.allowed() || !owner.connectionVersion) { owner.progressAt = now; return; }
+  const current = playback.live && playback.item && playback.item.id === owner.id;
+  if (!current && playback.owner) { owner.progressAt = now; return; }
+  // 真机首次启动可能先缓冲约 10 秒。只有尚未建流、播放器丢失或已开始后停止推进才缩短等待。
+  const timeout = !current || !playback.requested || owner.state.status === 'ready' ? 6000 : owner.mediaTime > 0 ? 10000 : 15000;
+  if (current && Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
     if (owner.focusRetryGeneration != null && playback.generation > owner.focusRetryGeneration) owner.focusRetryGeneration = null;
     owner.mediaTime = playback.time; owner.progressAt = now;
     if (owner.stalled) { owner.stalled = false; playbackFailure = ''; }
-  } else if (now - owner.progressAt >= 20000 && !owner.stalled) {
+    if (owner.mediaTime >= 20) { owner.recoveryAttempts = 0; owner.nextRecoveryAt = 0; }
+  } else if (now - owner.progressAt >= timeout && !owner.stalled) {
     owner.stalled = true;
     playbackFailure = '音频连接未开始播放或已卡住，请点击重试；仍无声时请复制诊断记录';
     telemetry.record('audio_stalled');
@@ -369,9 +403,11 @@ function setForeground(value) {
       control('ack', { streamId: session.state.streamId, mediaTimeSeconds: playback.time }).catch(() => {});
   }
   const next = !!value;
-  if (session && foreground !== next) recordLifecycle(session, next ? 'foreground-before-refresh' : 'background');
+  if (session && foreground !== next) {
+    recordLifecycle(session, next ? 'foreground-before-refresh' : 'background');
+    session.progressAt = Date.now();
+  }
   foreground = next;
-  if (session) session.progressAt = Date.now();
   if (foreground) refresh().catch(() => {}); else { clearTimeout(timer); timer = null; }
 }
 async function setPaused(value, expectedSessionId = '') {

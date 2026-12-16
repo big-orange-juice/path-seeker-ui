@@ -78,8 +78,14 @@ function playbackTarget(page, ordered, locale) {
   const carried = starting || pending && pending.key === resumeKey(page) && pending.stageId;
   const playing = !paused && (carried || local.owner === 'tour' && local.playing);
   const selected = page.data.stop && page.data.stop.id;
+  const { state, audible } = stream;
+  // 追赶刚完成时，后台播放器可能还在消费旧站的缓冲，切语言不能把它重新排到队首。
+  const routeStage = audible && audible.kind === 'route' && (audible.superseded
+    ? state && !state.roomAudioPlaying && !state.held && !state.preview && !stream.heldIntent
+      && (state.queue || []).some(entry => entry.stageId === state.stageId && entry.status === 'playing') && state.stageId
+    : audible.stageId);
   const stage = stream.creating || starting ? carried
-    : stream.active ? stream.audible && stream.audible.kind === 'route' && stream.audible.stageId
+    : stream.active ? routeStage
     : carried || playing && selected;
   const index = ordered.findIndex(stop => stop.id === (stage || selected));
   const available = index >= 0 && (!stage || tour.narrations(ordered[index], locale).some(n => (n.chapters || []).some(c => c.audioUrl)));

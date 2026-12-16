@@ -8,7 +8,10 @@ function audibleAt(state, playback, validStream = true) {
   const tail = state.timeline[state.timeline.length - 1];
   if (!span && tail && time >= tail.end && time - tail.end < 3) span = tail;
   if (!span) return null;
+  const superseded = span.kind === 'route' && (span.start < (state.catchUpAtSeconds || 0)
+    || (state.queue || []).some(entry => entry.stageId === span.stageId && entry.status === 'skipped'));
   return { kind: span.kind, stageId: span.stageId, title: span.title, itemId: span.itemId,
+    ...(superseded ? { superseded: true } : {}),
     contentKey: span.contentKey,
     itemTimeSeconds: Math.max(0, Math.min(span.duration || 0, span.itemStart + time - span.start)), itemDurationSeconds: span.duration || 0 };
 }

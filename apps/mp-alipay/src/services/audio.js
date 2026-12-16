@@ -81,6 +81,7 @@ function create(token, { restoreMediaVolume }) {
   const active = context;
   const revision = ++contextVersion;
   let progressTime = null;
+  let reportedProgress = false;
   const valid = () => token === generation && active === context && revision === contextVersion;
   if (useBackground) { context.title = queue[index].title || '寻迹 · 城市漫游'; context.singer = ''; context.startTime = pendingSeek || 0; }
   else { context.autoplay = false; context.obeyMuteSwitch = false; }
@@ -93,6 +94,7 @@ function create(token, { restoreMediaVolume }) {
     if (paused && !nativePaused) { active.pause(); return; }
     if (nativePaused) { paused = false; pauseRequested = false; nativePaused = false; nativeControl = 'play'; }
     if (failed) { playing = false; notify(); return; }
+    if (livePlayback && hooks.liveEvent) hooks.liveEvent('play');
     playing = true; notify();
   };
   const stopped = () => {
@@ -111,9 +113,14 @@ function create(token, { restoreMediaVolume }) {
     const advancing = finite && progressTime !== null && time > progressTime + .1;
     if (!paused && active.paused !== true && (failed ? finite && time > failureTime + .1 : advancing && active.paused === false)) { failed = false; playing = true; }
     if (finite && (progressTime === null || playing || paused || active.paused === true || time < progressTime)) progressTime = time;
+    if (!reportedProgress && livePlayback && hooks.liveEvent && !paused && active.paused !== true && !failed && finite && time > 0) {
+      reportedProgress = true;
+      hooks.liveEvent('progress', time);
+    }
     notify();
   };
   listeners.CanPlay = () => {
+    if (valid() && livePlayback && hooks.liveEvent) hooks.liveEvent('canPlay');
     if (valid() && pendingSeek !== null) { active.seek(pendingSeek); pendingSeek = null; }
   };
   listeners.Ended = () => {
@@ -176,6 +183,7 @@ function next(token, options = {}) {
     hooks.video(Object.assign({}, item, { startTime: video.time, paused }), token); notify(); return;
   }
   create(token, options);
+  if (livePlayback && hooks.liveEvent) hooks.liveEvent('source');
   if (backgroundContext || context.src !== item.url) context.src = item.url;
   if (paused) context.pause();
   if (!paused && !backgroundContext) context.play();
@@ -198,8 +206,9 @@ function playLive(nextOwner, item, nextHooks = {}, options = {}) {
 }
 function updateLive(item) {
   if (!livePlayback || !queue[index]) return;
+  const titleChanged = item.title && queue[index].title !== item.title;
   queue[index] = Object.assign({}, queue[index], item);
-  if (backgroundContext && context && item.title) context.title = item.title;
+  if (backgroundContext && context && titleChanged) context.title = item.title;
 }
 function pause() { paused = true; pauseRequested = true; nativePaused = false; nativeControl = ''; if (context) context.pause(); if (video && hooks.videoControl) hooks.videoControl('pause'); playing = false; notify(); }
 function resume(expectedOwner) {

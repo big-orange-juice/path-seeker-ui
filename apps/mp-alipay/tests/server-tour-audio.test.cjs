@@ -929,6 +929,86 @@ test('native playback errors remain visible through successful state polling unt
   assert.equal(fixture.load('services/audio').snapshot().failed, false);
 });
 
+test('startup timings separate native play, readiness, positive progress and the first route span', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { fixture, manager, service, start, reply } = setup(context, false, true);
+  await start();
+  const refreshed = service.refresh();
+  const startup = { streamId: 'stream-1', outputBitrate: '96k', firstEncodedMs: 50, firstFlushMs: 55 };
+  reply(fixture.requests[1], { mediaTimeSeconds: 12, transport: { startup },
+    timeline: [{ start: 0, end: 1, kind: 'silence' },
+      { start: 1, end: 12, kind: 'route', stageId: stageIds[0], itemId: 'chapter0', itemStart: 0, duration: 30 }] });
+  await refreshed;
+  context.mock.timers.tick(140);
+  manager.emit('CanPlay'); manager.emit('TimeUpdate');
+  assert.equal(service.diagnostics().player.startup.progressMs, undefined);
+  context.mock.timers.tick(10600);
+  manager.currentTime = .2; manager.emit('TimeUpdate');
+  assert.equal(service.diagnostics().player.startup.routeProgressMs, undefined);
+  context.mock.timers.tick(1100);
+  manager.emit('CanPlay'); manager.emit('Play');
+  manager.currentTime = 1.3; manager.emit('TimeUpdate');
+  const result = service.diagnostics();
+  assert.equal(result.player.startup.playMs, 0);
+  assert.equal(result.player.startup.canPlayMs, 140);
+  assert.equal(result.player.startup.progressMs, 10740);
+  assert.equal(result.player.startup.firstTimeSeconds, .2);
+  assert.equal(result.player.startup.routeProgressMs, 11840);
+  assert.equal(result.player.startup.routeStageId, stageIds[0]);
+  assert.deepEqual(plain(result.server.startup), startup);
+});
+
+test('a streaming phone can buffer ten seconds but a stuck startup is rebuilt once with a new URL', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { fixture, page, manager, service, start, reply, assignments } = setup(context, false, true);
+  manager.play = () => { manager.paused = false; };
+  let titleWrites = 0;
+  Object.defineProperty(manager, 'title', { set() { titleWrites++; } });
+  await start();
+  const initialUrl = manager.url;
+  const [lateCanPlay] = manager.callbacks('CanPlay');
+  manager.emit('CanPlay');
+  assert.match(initialUrl, /&connection=\d{13}-1$/);
+  context.mock.timers.tick(11000);
+  const first = service.refresh();
+  reply(fixture.requests[1], { mediaTimeSeconds: 10.7, schedulerStatus: 'route-playing', timeline: [] });
+  await first;
+  assert.equal(assignments(), 1);
+  assert.equal(titleWrites, 1);
+  assert.equal(page.data.followStatus, '正在加载讲解');
+  assert.equal(page.data.audioLagText, '播放延迟约 11 秒');
+  context.mock.timers.tick(5000);
+  const stalled = service.refresh();
+  reply(fixture.requests[2], { mediaTimeSeconds: 15.8 }); await tick();
+  assert.equal(fixture.requests[3].options.data.command, 'resume');
+  reply(fixture.requests[3]); await tick();
+  assert.equal(fixture.requests[4].options.data.command, 'reconnect');
+  reply(fixture.requests[4], { status: 'disconnected' }); await stalled;
+  assert.equal(assignments(), 2);
+  assert.match(manager.url, /&connection=\d{13}-2$/);
+  assert.equal(service.diagnostics().player.connectionVersion, 2);
+  lateCanPlay();
+  assert.equal(service.diagnostics().player.startup.canPlayMs, undefined);
+  assert.equal(service.diagnostics().recoveryAttempts, 1);
+  assert.equal(service.snapshot().stalled, false);
+});
+
+test('a missing player is recovered after six seconds even if the foreground state is repeated', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { fixture, service, start, reply, assignments } = setup(context, false, true);
+  await start();
+  fixture.load('services/audio').stop('tour');
+  context.mock.timers.tick(6100);
+  service.setForeground(true);
+  reply(fixture.requests[1], { mediaTimeSeconds: 6 }); await tick();
+  assert.equal(fixture.requests[2].options.data.command, 'resume');
+  reply(fixture.requests[2]); await tick();
+  assert.equal(fixture.requests[3].options.data.command, 'reconnect');
+  reply(fixture.requests[3], { status: 'disconnected' }); await tick();
+  assert.equal(assignments(), 2);
+  assert.equal(service.snapshot().recovering, false);
+});
+
 test('a native player stuck at zero exposes a retryable failure instead of pretending to play', async context => {
   context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { fixture, page, service, start, reply, assignments } = setup(context);
@@ -977,7 +1057,7 @@ test('playback diagnostics identify server and native state without exposing med
   manager.emit('Error', { errorMessage: 'https://test/media.mp3?ticket=secret Authorization: Bearer access' });
   page.copyAudioReport();
   const report = JSON.parse(fixture.clipboard);
-  assert.equal(report.version, 'tour-audio-ios-rebuild-20261129');
+  assert.equal(report.version, 'tour-audio-catchup-20261217');
   assert.equal(report.sessionId, 'session-1');
   assert.equal(report.player.failed, true);
   assert.equal(report.selectedStageId, stageIds[0]);

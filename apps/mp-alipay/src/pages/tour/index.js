@@ -231,7 +231,8 @@ Page({
       && typeof state.streamId === 'string' && state.streamId && (!audible.kind || audible.kind === 'silence')
       && this.data.stops.find(stop => stop.id === state.replayableStageId);
     const followStatus = interruption.blocked() ? interruptionNotice : value.recovering ? followCopy.recovering : value.error || state.error ? followCopy.interrupted : value.pausedIntent ? followCopy.paused : value.heldIntent ? this._serverExtraRequest ? followCopy.video : followCopy.asking
-      : !healthy ? followCopy.connect : ['idle', 'room', 'route'].includes(audible.kind) ? followCopy[audible.kind]
+      : !healthy ? (owns && state.status === 'streaming' && state.mediaTimeSeconds > 0 ? followCopy.loading : followCopy.connect)
+        : ['idle', 'room', 'route'].includes(audible.kind) ? followCopy[audible.kind]
         : followAudio.waitingStatus(state, followCopy, this.data.stops[this.data.stops.length - 1]);
     const audioLag = Math.round(value.lagSeconds || 0);
     this._userPaused = value.pausedIntent || !!(owns && playback.nativePaused);
@@ -248,7 +249,7 @@ Page({
       ...(nextVisit.status !== 1 || value.visitFinished ? { tourStage: 'overview', contentOpen: false, queueOpen: false } : {}) });
     if (value.visitFinished) { this.finishPlayback(); return; }
     if (playback.owner === 'tour-extra') this.updateServerExtraProgress(playback);
-    if (healthy && !value.recovering) this.maybeStartVideoInterlude(audible);
+    if (healthy && !value.recovering && !audible.superseded) this.maybeStartVideoInterlude(audible);
   },
   maybeStartVideoInterlude(audible) {
     if (!this._visible || this._asking || this._userPaused || this.data.chatOpen || this.data.recording || this.data.transcribing

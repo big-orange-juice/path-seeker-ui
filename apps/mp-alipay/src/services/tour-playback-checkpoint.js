@@ -19,6 +19,16 @@ function save(owner, playback, force = false) {
   const spans = owner.state.timeline || [];
   const last = owner.state.playbackFinished && spans.filter(span => span.kind === 'route').slice(-1)[0];
   const audible = last ? Object.assign({}, last, { itemTimeSeconds: last.duration }) : audibleAt(owner.state, playback);
+  // 手机可能还在播追赶前的缓冲。清除同一行程的旧断点，保留服务端刚选定的新站。
+  const floor = owner.state.catchUpAtSeconds;
+  if (floor > 0 && owner.clearedFloor !== owner.state.streamId + ':' + floor) {
+    try {
+      if (read(owner.userId, owner.options)) storage.remove(key(owner.userId));
+      owner.clearedFloor = owner.state.streamId + ':' + floor;
+      owner.checkpointAt = 0;
+    } catch (error) { diag('tour-checkpoint-clear', error.message); }
+  }
+  if (audible && audible.superseded) return;
   if (!audible || audible.kind !== 'route' || !audible.stageId || !audible.itemId || !audible.contentKey) return;
   const now = Date.now();
   if (!force && owner.checkpointAt && now - owner.checkpointAt < 2000) return;

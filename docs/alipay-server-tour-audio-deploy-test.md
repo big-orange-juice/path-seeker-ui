@@ -108,13 +108,14 @@ sudo systemctl status cultural-tourism-api --no-pager
 
 ### 2.2 Nginx
 
-在 `www.omahaaigc.com` 的 HTTPS `server` 中加入以下两个 `location`。WebAPI 与 Nginx 同机且监听 8199 时，保留 `127.0.0.1:8199`。只有 API 在其他主机或容器网络时才替换上游。
+在 `www.omahaaigc.com` 的 HTTPS `server` 中加入以下两个 `location`，与通用 `location /path-seeker/api/` 同级。若已有这些规则，原地核对或更新，避免重复定义。创建会话的 POST 不带尾斜杠，保留第一段精确匹配可以避免 301 跳转。WebAPI 与 Nginx 同机且监听 8199 时，保留 `127.0.0.1:8199`。只有 API 在其他主机或容器网络时才替换上游。
 
 ```nginx
 location = /path-seeker/api/TourAudioSessions {
     proxy_pass http://127.0.0.1:8199/api/TourAudioSessions;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_read_timeout 120s;
@@ -125,6 +126,7 @@ location ^~ /path-seeker/api/TourAudioSessions/ {
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_buffering off;
@@ -172,12 +174,21 @@ pnpm --filter @path-seeker/mp-alipay build
 
 1. 司机 APP 登录、开房、开启位置共享，确认服务器能持续收到司机新定位。测试自动路线讲解时先暂停司机实时讲话，避免其按优先级持续占用音频。
 2. 游客用支付宝加入同一房间，选择有已生成音频的语言和路线，开始行程并开启“跟随车夫”。跟随期间播放区应显示波形和自动讲解状态。
-3. 开发工具或日志应看到创建 `/TourAudioSessions`，随后只有一条 `media.mp3` 长请求。不要通过“我的 → 锁屏音频验证”代替这一步。
+3. 开发工具或日志应看到创建 `/TourAudioSessions`，随后请求 `media.mp3`。同次设置音频源可能有多个探测和播放请求，应共享一个 `streamId`。请用真实跟随会话核对。
 4. 司机进入有效节点范围，确认真实讲解自动播放。打开内容页并浏览其他节点：图文可查看，手动播放控件不可用，当前讲解不被打断；打开/关闭内容、队列不应更换媒体 URL。
 5. 关闭“跟随车夫”后，确认内容页恢复播放、重播和进度操作，可播放刚浏览的节点，不必退出房间。暂停后应安静；恢复时重建媒体连接以清除旧缓冲。再开启跟随，确认自动讲解恢复。提问并关闭问答后路线可恢复；补充音频、手动视频在关闭跟随后测试。
 6. 切到其他应用再返回，确认房间重连没有让持续音频断掉。切换游客账号或退出房间后，旧连接必须停止。
 
 若创建接口 404，检查新 WebAPI 和 Nginx 路径。若创建时报 FFmpeg 失败，检查配置与运行用户执行权限。若一直静音，先看状态的 `stageId / queue / error / driverSampledAt`：没有新鲜司机位置、主体音频缺失、自动播放关闭、锁定内容或司机正在讲话都会影响节点播放。
+
+### 3.1 起播和切换语言后的追赶
+
+使用 `tour-audio-catchup-20261217` 版诊断。在会贤堂播放中途切到英语，继续经过第 3 至第 6 站。到第 6 站后等手机播放进度进入本站讲解，再复制诊断。若仍未播放，在异常发生时复制即可。无需提供媒体链接、票据或登录信息。
+
+- 开启跟随和自动播放，解锁内容。相邻一站允许排队。落后至少两个站位或已积压两站时，服务端切到路线顺序最靠后的已确认到站节点。追赶中的讲解若未结束就又到新站，继续跟进。讲解自然播完后恢复常规排队。
+- 查看 `server.transport.events` 的 `catch-up` 记录和 `server.queue`。被截断或略过的站应为 `skipped`，到访仍有效。自动追赶期间 `streamId` 不应变化，手机已经缓冲的旧音频可能还会短暂播放。切语言本身会新建会话。
+- `player.startup` 从设置音频源开始计时。`canPlayMs`、`playMs`、`progressMs` 分别记录首次可播放通知、播放通知和首次正向进度。`routeProgressMs` 是首次观察到播放进度落入讲解时间段的耗时，受轮询间隔影响。字段缺失表示尚未观测到该事件。
+- `server.startup` 从服务端开始处理该媒体流计时。`firstEncodedMs` 是首批 MP3 字节就绪时间，`firstFlushMs` 是首次写出并刷新完成时间，`encoded128KiBMs` 只计单个编码器产出的字节。该采样点用于对照，不代表支付宝有固定的缓冲阈值。两端计时起点不同。
 
 ## 4. 正式现场验收：Android 和 iPhone 分别执行
 
