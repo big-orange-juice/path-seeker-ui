@@ -79,6 +79,12 @@ function playbackTarget(page, ordered, locale) {
   return { stream, paused, playing, stage, index, available };
 }
 
+function needsTimeline(target) {
+  const { stream, playing } = target;
+  return playing && !stream.audible && stream.state && stream.state.streamId
+    && Array.isArray(stream.state.timeline) && !stream.heldIntent && !stream.recovering;
+}
+
 function switchLanguage(page, locale) {
   const previous = page._languageSwitch;
   if (previous && previous.locale === locale) return previous.promise;
@@ -106,18 +112,37 @@ function switchLanguage(page, locale) {
     check();
     if (page._languageSwitch !== operation) return;
     let target = playbackTarget(page, ordered, locale);
+    // 播放器可能已越过上一次轮询的时间线。先核实实际听到的内容，再变更订阅，避免误用地图选中站。
+    if (needsTimeline(target)) {
+      await sessions.refresh({ timelineOnly: true });
+      check();
+      if (page._languageSwitch !== operation) return;
+      target = playbackTarget(page, ordered, locale);
+      if (needsTimeline(target)) throw Error(page.data.followCopy.checking);
+    }
     if (!target.available) throw Error(page.data.messages.noNarration);
     if (room && !room.isHost && !['closed','draining'].includes(room.status)) {
       // 订阅等待期间可能到站、进入静音或被用户暂停。停掉旧流前再读取一次实际播放状态。
       await translation.applyPreference(locale, { deferAudioStop: true });
       check();
-      if (sessions.active()) target = playbackTarget(page, ordered, locale);
+      if (sessions.active()) {
+        const latest = playbackTarget(page, ordered, locale);
+        // 服务端切换订阅会关闭旧流，播放器可能先于 HTTP 响应收到结束事件。
+        // 仅接续原本在播且仍指向同一站的讲解，不能覆盖暂停、车夫讲话或等待到站。
+        if (target.playing && target.stage && !latest.paused && latest.stage === target.stage
+          && latest.stream.sessionId === target.stream.sessionId && !latest.stream.heldIntent && audio.snapshot().failed) {
+          latest.playing = true;
+        }
+        target = latest;
+      }
     }
     const { stream, paused, playing, stage, index, available } = target;
     const current = page.data.visit;
     page.saveCheckpoint();
-    if (sessions.active()) sessions.stop();
-    audio.stop('tour');
+    // 支付宝复用同一后台播放器。等旧源 Stop 完成再绑定新源，避免迟到的事件暂停新语言。
+    if (sessions.active()) await sessions.stop('', { waitForPlayer: true, waitForServer: false });
+    else await audio.stop('tour', true);
+    check();
     page._userPaused = paused;
     page._serverFailedKey = '';
     page._languageResume = null;

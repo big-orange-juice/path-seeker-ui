@@ -69,6 +69,8 @@ function setup(context: TestContext) {
   const room: any = { room: shallowRef({ roomId: '396571645583691776', code: '12345678', isHost: false, status: 'live' }),
     following: shallowRef(true), continuousAudio: shallowRef(false), connected: shallowRef(true), recovering: shallowRef(false),
     muted: shallowRef(false), displayNotice: shallowRef(''), recoverRoom: async () => true,
+    syncTourLanguage: async () => true,
+    leaves: 0, async leave() { room.leaves++; room.room.value = null },
     setContinuousAudio(value: boolean) { room.continuousAudio.value = value },
     finishRoom() { room.room.value = { ...room.room.value, status: 'closed' }; room.following.value = false; room.displayNotice.value = '车夫已解散房间' } }
   const asking = shallowRef(false)
@@ -139,6 +141,22 @@ test('room dismissal stops continuous audio and keeps the page in a normal ended
   assert.equal(fixture.media[0].paused, true)
   assert.equal(fixture.media.length, 1)
   assert.equal(fixture.gpsRequests(), 0)
+})
+
+for (const complete of [true, false]) test('last playback confirmation keeps server progress and leaves only the guest room, complete=' + complete, async context => {
+  const f = setup(context)
+  await f.start()
+  const visit = { ...f.fixture.visit, currentStageId: 'stage-b', status: complete ? 2 : 1,
+    completedStageIds: complete ? ['stage-a', 'stage-b'] : ['stage-b'] }
+  f.setState({ visit, status: complete ? 'ended' : 'streaming', playbackFinished: !complete, paused: true })
+  f.driver.visibility(true)
+  await tick()
+  assert.deepEqual(f.journey.visit.value, visit)
+  assert.equal(f.journey.currentStop.value.id, 'stage-b')
+  assert.equal(f.driver.playback.value.active, false)
+  assert.equal(f.room.leaves, 1)
+  assert.equal(f.fixture.visitWrites.length, 0)
+  assert.equal(f.requests.filter(entry => entry.path === '/TourAudioSessions').length, 1)
 })
 
 test('turning following off releases the server stream and restores explicit local playback', async context => {

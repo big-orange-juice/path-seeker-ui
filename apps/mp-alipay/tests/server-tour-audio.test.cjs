@@ -103,6 +103,23 @@ test('an expired session reported as HTTP 400 releases the stale player', async 
   assert.equal(service.active(), false);
 });
 
+test('repeated fresh driver samples between arrivals do not show a missing location', async context => {
+  const { fixture, page, service, start, reply } = setup(context, true, true);
+  await start();
+  for (const [status, expected] of [
+    ['valid', '跟随中 · 到站自动讲解'],
+    ['duplicate-or-out-of-order', '跟随中 · 到站自动讲解'],
+    ['stale', '已连接，正在等待车夫定位'],
+    ['unavailable', '已连接，正在等待车夫定位'],
+    ['weak-accuracy', '已连接，正在等待车夫定位']
+  ]) {
+    const refresh = service.refresh();
+    reply(fixture.requests.at(-1), { schedulerStatus: 'waiting-arrival', arrival: { status } });
+    await refresh;
+    assert.equal(page.data.followStatus, expected, status);
+  }
+});
+
 test('waiting English listener can replay once without rebuilding the stream or turning off following', async context => {
   const { fixture, page, service, start, reply, assignments } = setup(context, true, true);
   await start();
@@ -327,6 +344,23 @@ test('server emission of final audio does not leave the room before playback con
   assert.equal(service.active(), true);
   assert.equal(translation.snapshot().room.roomId, roomId);
   assert.ok(!fixture.requests.some(request => request.options.url.endsWith('/leave')));
+});
+
+test('only a silent tail after the final stop shows completion pending, without leaving early', async context => {
+  const { fixture, page, service, translation, start, reply } = setup(context, true, true);
+  await start();
+  for (const [stageId, kind, expected] of [
+    [stageIds[0], 'silence', '跟随中 · 到站自动讲解'],
+    [stageIds[1], 'route', '正在自动讲解'],
+    [stageIds[1], 'silence', '正在确认末站播放进度']
+  ]) {
+    const refresh = service.refresh();
+    reply(fixture.requests.at(-1), { schedulerStatus: 'waiting-arrival', queue: [{ stageId, status: 'emitted' }],
+      timeline: [{ start: 0, end: 10, kind, stageId: kind === 'route' ? stageId : null, itemStart: 0, duration: 10 }] });
+    await refresh;
+    assert.equal(page.data.followStatus, expected);
+    assert.equal(translation.snapshot().room.roomId, roomId);
+  }
 });
 
 test('system interruption pauses the server and end or foreground polling cannot automatically resume it', async context => {

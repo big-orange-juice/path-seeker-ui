@@ -42,7 +42,12 @@ function api(owner, endpoint, options = {}) {
 function visitFinished(state) {
   return !!state && (state.playbackFinished || !!state.visit && [2, 3].includes(state.visit.status));
 }
-function snapshot() { const owner = session || pending, state = session && session.state || null, playback = audio.snapshot(); return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state, visitFinished: visitFinished(state),
+function snapshot() {
+  const owner = session || pending, state = session && session.state || null, playback = audio.snapshot();
+  // 原生播放器在 Ended / Error 时可能把 currentTime 清零。只能沿用同一条流已实际播放的时间。
+  if (session && playback.failed && playback.live && playback.item && playback.item.id === session.id
+    && session.playbackGeneration === playback.generation && session.mediaTime > playback.time) playback.time = session.mediaTime;
+  return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state, visitFinished: visitFinished(state),
   context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId,
     language: owner.options.language, startStageId: owner.options.startStageId } : null,
   audible: audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
@@ -215,7 +220,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
   const key = [options.roomId, options.visitId, options.routeId, options.guideId || '', options.language].join('|');
   if (!rebuildForRetry && session && session.key === key && owns(session)) return session.state;
   if (pending && pending.key === key) return pending.promise;
-  const release = stop('', rebuildForRetry);
+  const release = stop('', { waitForPlayer: rebuildForRetry });
   if (!options.startStageId) {
     const saved = checkpoint.read(currentUser(), options);
     if (saved) options = Object.assign({}, options, { checkpoint: saved });
@@ -322,14 +327,17 @@ function control(command, values = {}, expectedSessionId = '') {
   result.catch(error => { if (current(owner) && !error.cancelled) { owner.controlFailure = { command, message: error.message }; publish(); } });
   return result;
 }
-async function refresh() {
+async function refresh({ timelineOnly = false } = {}) {
   const owner = session;
-  if (!owner || !owns(owner) || request) { schedule(); return null; }
+  if (!owner || !owns(owner)) { schedule(); return null; }
+  // 切换语言只等本次时间线更新，不必等后续的进度确认或重连指令。
+  if (request) return timelineOnly ? request : null;
   const pendingRequest = request = api(owner, path(owner.id));
   const playbackGeneration = audio.snapshot().generation;
   try {
     const state = await pendingRequest;
     if (!accept(owner, state)) return owns(owner) ? owner.state : null;
+    if (timelineOnly) return state;
     const playback = audio.snapshot(), now = Date.now();
     if (foreground && !interruption.blocked() && owner.focusRetryGeneration == null && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
       && (playback.failed || owner.stalled || state.status === 'disconnected') && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
@@ -421,7 +429,7 @@ function reconnect(owner) {
   })();
   return owner.reconnecting;
 }
-function stop(error = '', waitForStop = false) {
+function stop(error = '', { waitForPlayer = false, waitForServer = true } = {}) {
   const owner = session;
   if (owner) checkpoint.save(owner, audio.snapshot(), true);
   if (session || pending) recordDetached(pending ? 'create-cancelled' : 'stopped', session || pending, error);
@@ -433,11 +441,12 @@ function stop(error = '', waitForStop = false) {
   if (request) request.abort(); request = null;
   const playback = audio.snapshot();
   let released;
-  if (playback.live && owner && playback.item && playback.item.id === owner.id) released = audio.stop('tour', waitForStop);
+  if (playback.live && owner && playback.item && playback.item.id === owner.id) released = audio.stop('tour', waitForPlayer);
   if (owner && playback.owner === 'tour-extra') audio.stop('tour-extra');
   publish();
   const revoked = owner ? revoke(owner) : Promise.resolve();
-  return waitForStop ? Promise.all([released, revoked]).then(([event]) => event) : revoked;
+  if (!waitForServer) return released;
+  return waitForPlayer ? Promise.all([released, revoked]).then(([event]) => event) : revoked;
 }
 interruption.subscribe((value, event) => {
   const owner = session || pending;

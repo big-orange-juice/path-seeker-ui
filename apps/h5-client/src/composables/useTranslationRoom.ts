@@ -115,6 +115,8 @@ export const useTranslationRoomStore = defineStore('translation-room', () => {
   }
 
   function handleEvent(event: RoomEvent) {
+    if ((event.type === 'subscription.ready' || event.type === 'subscription.changed')
+      && (event.subscriptionVersion ?? 0) < cursor.version) return
     if (!cursor.accept(event)) return
     if (questions.event(event)) return
     if (event.type === 'input.paused') { pauseWaiter?.resolve(); return }
@@ -220,6 +222,25 @@ export const useTranslationRoomStore = defineStore('translation-room', () => {
     })()
     recovery = pending
     return pending
+  }
+
+  async function syncTourLanguage(roomId: string, locale: string, force: boolean, current: () => boolean) {
+    const version = sessionVersion
+    const valid = () => alive && version === sessionVersion && current() && room.value?.roomId === roomId
+      && !room.value.isHost && !['closed', 'draining'].includes(room.value.status)
+    // 重新入房会带回原订阅。等它完成后再同步，避免先切好的语言被覆盖。
+    if (recovery && !await recovery) return false
+    if (!valid()) return false
+    const targetLanguage = roomLocale(locale)
+    if (!force && language.value === targetLanguage) return true
+    await roomRequest(`/${encodeURIComponent(roomId)}/subscription`, { targetLanguage })
+    if (!valid()) return false
+    setLanguage(targetLanguage)
+    translated.value = ''
+    textFeed.clear()
+    feed.value = []
+    audioError.value = ''
+    return true
   }
 
   function setContinuousAudio(value: boolean) {
@@ -488,10 +509,10 @@ export const useTranslationRoomStore = defineStore('translation-room', () => {
     questions: questions.questions, questionRecording: questions.recording, questionUploading: questions.uploading, questionPlaying: questions.playing, questionError: questions.error,
     startQuestion: questions.startRecording, stopQuestion: questions.stopRecording, cancelQuestion: questions.cancelRecording,
     listenQuestions: () => perform(questions.listen), stopQuestions: questions.stopPlayback,
-    prepareEntry, setLanguage, loadPermission, create, join, startSpeaking, end, leave, toggleMute, changeLanguage, finishRoom, recoverRoom, setContinuousAudio }
+    prepareEntry, setLanguage, loadPermission, create, join, startSpeaking, end, leave, toggleMute, changeLanguage, finishRoom, recoverRoom, syncTourLanguage, setContinuousAudio }
 })
 
 export function useTranslationRoom() {
   const store = useTranslationRoomStore()
-  return { ...storeToRefs(store), startQuestion: store.startQuestion, stopQuestion: store.stopQuestion, cancelQuestion: store.cancelQuestion, listenQuestions: store.listenQuestions, stopQuestions: store.stopQuestions, prepareEntry: store.prepareEntry, setLanguage: store.setLanguage, loadPermission: store.loadPermission, create: store.create, join: store.join, startSpeaking: store.startSpeaking, end: store.end, leave: store.leave, toggleMute: store.toggleMute, changeLanguage: store.changeLanguage, finishRoom: store.finishRoom, recoverRoom: store.recoverRoom, setContinuousAudio: store.setContinuousAudio }
+  return { ...storeToRefs(store), startQuestion: store.startQuestion, stopQuestion: store.stopQuestion, cancelQuestion: store.cancelQuestion, listenQuestions: store.listenQuestions, stopQuestions: store.stopQuestions, prepareEntry: store.prepareEntry, setLanguage: store.setLanguage, loadPermission: store.loadPermission, create: store.create, join: store.join, startSpeaking: store.startSpeaking, end: store.end, leave: store.leave, toggleMute: store.toggleMute, changeLanguage: store.changeLanguage, finishRoom: store.finishRoom, recoverRoom: store.recoverRoom, syncTourLanguage: store.syncTourLanguage, setContinuousAudio: store.setContinuousAudio }
 }

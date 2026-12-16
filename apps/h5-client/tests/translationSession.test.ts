@@ -182,6 +182,43 @@ test('room recovery distinguishes confirmed dismissal from unrelated permission 
   assert.equal(store.error, '')
 })
 
+test('tour synchronizes only this guest subscription and ignores a late older language event', async context => {
+  const store = setup(context)
+  await store.join('12345678', 'zh-CN')
+  const roomId = store.room.roomId
+  await store.syncTourLanguage(roomId, 'zh', false, () => true)
+  assert.equal(fixture.requests.length, 1)
+  await store.syncTourLanguage(roomId, 'en', false, () => true)
+  assert.deepEqual(fixture.requests.at(-1), { path: '/' + roomId + '/subscription', data: { targetLanguage: 'en' } })
+  assert.equal(store.language, 'en')
+  const socket = fixture.sockets[0]
+  for (const [subscriptionVersion, targetLanguage] of [[2, 'en'], [1, 'zh-CN']]) {
+    socket.onmessage({ data: JSON.stringify({ type: 'subscription.changed', subscriptionVersion, targetLanguage, payload: { room: store.room } }) })
+  }
+  assert.equal(store.language, 'en')
+  fixture.pending = Promise.reject(Error('每个房间最多同时收听三种语言'))
+  await assert.rejects(store.syncTourLanguage(roomId, 'ja', false, () => true), /三种语言/)
+  assert.equal(store.language, 'en')
+  assert.equal(socket.closed, false)
+})
+
+test('stale tour subscription cannot change the next room after recovery or leave', async context => {
+  const store = setup(context)
+  await store.join('12345678', 'zh')
+  const roomId = store.room.roomId
+  let resolve!: (value: unknown) => void
+  fixture.pending = new Promise(done => { resolve = done })
+  const recovery = store.recoverRoom(roomId)
+  const sync = store.syncTourLanguage(roomId, 'en', false, () => true)
+  assert.equal(fixture.requests.at(-1).path, '/join')
+  await store.leave(false)
+  resolve({ ...store.room, roomId, status: 'open' })
+  assert.equal(await recovery, false)
+  assert.equal(await sync, false)
+  assert.equal(store.language, 'zh-CN')
+  assert.equal(fixture.requests.some((entry: any) => entry.path.endsWith('/subscription')), false)
+})
+
 test('room recovery cannot restore a room dismissed while the join response was in flight', async context => {
   const store = setup(context)
   await store.join('12345678', 'zh')

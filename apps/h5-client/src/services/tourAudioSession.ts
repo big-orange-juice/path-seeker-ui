@@ -41,6 +41,7 @@ export interface TourAudioState {
   paused: boolean
   held: boolean
   roomAudioPlaying: boolean
+  playbackFinished?: boolean
   queue: { stageId: string; status: string }[]
   visit: RouteVisit
   timeline: TourAudioSpan[]
@@ -75,6 +76,8 @@ interface TourAudioDependencies {
   claim: () => void
   release: () => void
   recoverRoom: (roomId: string) => Promise<boolean>
+  syncTourLanguage: (roomId: string, language: string, force: boolean, current: () => boolean) => Promise<boolean>
+  onFinished: (roomId: string, state: TourAudioState) => void
 }
 
 interface Owner {
@@ -89,6 +92,10 @@ interface Owner {
   held: boolean
   previousStream: string
   media: HTMLAudioElement | null
+  mediaError: string
+  progressAt: number
+  mediaTime: number
+  connection: number
   commands: Promise<unknown>
   pending: Promise<TourAudioState | null> | null
 }
@@ -96,6 +103,13 @@ interface Owner {
 const cancelled = () => Object.assign(Error('讲解会话已变更'), { cancelled: true })
 export const isTourAudioCancelled = (error: unknown) => Boolean((error as { cancelled?: boolean } | null)?.cancelled)
 const endedStatuses = ['closed', 'ended', 'expired']
+const stalledMessage = '讲解播放已停滞，请重新连接'
+
+function sessionMissing(failure: unknown) {
+  const missing = failure as { statusCode?: number; code?: number; message?: string }
+  return missing.statusCode === 404 || missing.code === 10004
+    || missing.statusCode === 400 && missing.message === '讲解会话已结束，请重新开始'
+}
 
 export function createTourAudioSession(dependencies: TourAudioDependencies) {
   let owner: Owner | null = null
@@ -117,14 +131,15 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     const state = owner?.state ?? null
     const media = owner?.media
     const time = media?.currentTime ?? 0
+    const problem = owner?.mediaError || error
     const validStream = state && state.streamId !== owner?.previousStream && media
     let span = validStream ? state.timeline?.find(item => time >= item.start && time < item.end) : undefined
     const tail = validStream ? state.timeline?.[state.timeline.length - 1] : undefined
     if (!span && tail && time >= tail.end && time - tail.end < 3) span = tail
     return {
-      active: Boolean(owner), creating: Boolean(owner?.pending), recovering, blocked, error,
+      active: Boolean(owner), creating: Boolean(owner?.pending), recovering, blocked, error: problem,
       paused: Boolean(owner?.paused), held: Boolean(owner?.held),
-      playing: Boolean(media && !media.paused && !owner?.paused && !owner?.held && !blocked && !error), state,
+      playing: Boolean(media && !media.paused && !owner?.paused && !owner?.held && !blocked && !problem), state,
       audible: span ? { kind: span.kind, stageId: span.stageId, title: span.title,
         time: Math.max(0, Math.min(span.duration, span.itemStart + time - span.start)), duration: span.duration } : null,
     }
@@ -174,6 +189,12 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     if (!current(target) || state.sessionId !== target.id || state.visitId !== target.options.visitId || state.routeId !== target.options.routeId) return false
     if (target.state && state.revision < target.state.revision) return false
     target.state = state
+    // 中途上车的游客听完末站后，行程可能仍有未听站点。以服务端确认的进度收尾。
+    if (state.playbackFinished || [2, 3].includes(state.visit.status)) {
+      stop()
+      dependencies.onFinished(target.options.roomId, state)
+      return false
+    }
     if (endedStatuses.includes(state.status)) {
       stop()
       if (state.visit.status === 1) {
@@ -190,16 +211,25 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     return true
   }
 
-  async function play(target: Owner) {
+  function play(target: Owner) {
     if (!current(target) || target.paused || target.held || !foreground) return
     const media = prepared || target.media || dependencies.audio()
     prepared = null
     disposeMedia(target)
     target.media = media
     target.previousStream = target.state?.streamId ?? ''
+    target.mediaError = ''
+    target.mediaTime = 0
+    target.progressAt = Date.now()
     blocked = false
     error = ''
-    const valid = () => current(target) && target.media === media
+    const connection = ++target.connection
+    const valid = () => current(target) && target.media === media && connection === target.connection
+    function interrupted() {
+      if (!valid()) return
+      target.mediaError = '讲解播放已中断，请重新连接'
+      publish()
+    }
     media.preload = 'none'
     media.src = `${target.url}&connection=h5_${Date.now()}_${++requestSequence}`
     media.onplay = media.onplaying = () => {
@@ -211,19 +241,50 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     }
     media.onpause = () => {
       if (!valid()) return
-      if (!target.paused && !target.held) void control('pause').catch(() => {})
+      if (!target.paused && !target.held && !media.ended && !media.error && !target.mediaError) void control('pause').catch(() => {})
       publish()
     }
-    media.onerror = media.onended = () => {
-      if (valid()) { error = '讲解播放已中断，请重新连接'; publish() }
-    }
+    media.onerror = media.onended = interrupted
     media.ontimeupdate = () => { if (valid()) publish() }
     dependencies.claim()
     publish()
-    try { await media.play() }
-    catch {
-      if (valid()) { blocked = true; error = '请点击播放或重新连接，继续收听讲解'; publish() }
+    function refused() {
+      if (!valid() || target.paused || target.held || target.mediaError) return
+      blocked = true
+      target.mediaError = '请点击播放或重新连接，继续收听讲解'
+      publish()
     }
+    // 浏览器可能一直等待首包。不能让 play() 阻塞轮询或下一次连接。
+    try { void media.play().catch(refused) } catch { refused() }
+  }
+
+  async function createWithRepair(target: Owner): Promise<CreatedTourAudio | null> {
+    const { options } = target
+    const valid = () => current(target)
+    let rejoined = false, repaired = false, force = false
+    // 只针对明确的成员失效和语言不一致各修复一次，避免容量拒绝或限流时重复创建。
+    while (valid()) {
+      try {
+        const synced = await dependencies.syncTourLanguage(options.roomId, options.language, force, valid)
+        if (!valid()) throw cancelled()
+        if (!synced) return null
+        force = false
+        return await dependencies.request('/TourAudioSessions', 'POST', { ...options, paused: target.paused })
+      } catch (failure) {
+        if (!valid()) throw cancelled()
+        const denied = failure as { statusCode?: number; code?: number; message?: string }
+        if (!repaired && denied.statusCode === 400 && denied.code === 10001
+          && denied.message === '收听语言与房间订阅不一致，请先切换房间语言') {
+          repaired = force = true
+          continue
+        }
+        if (rejoined || denied.statusCode !== 403 || denied.code !== 10003
+          || !['请先加入房间', '请使用已加入房间的游客账号开始收听'].includes(denied.message || '')) throw failure
+        rejoined = true
+        if (!await dependencies.recoverRoom(options.roomId)) return null
+      }
+    }
+    throw cancelled()
   }
 
   async function start(options: TourAudioOptions): Promise<TourAudioState | null> {
@@ -234,6 +295,7 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     stop(true)
     const target: Owner = { key, account, options: { ...options }, id: '', url: '', state: null,
       intent: 0, paused: options.paused || !foreground, held: false, previousStream: '', media: null,
+      mediaError: '', progressAt: 0, mediaTime: 0, connection: 0,
       commands: Promise.resolve(), pending: null }
     owner = target
     const previousCreation = creation
@@ -241,24 +303,15 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
       try {
         await previousCreation.catch(() => {})
         if (!current(target)) throw cancelled()
-        let result: CreatedTourAudio
-        try { result = await dependencies.request('/TourAudioSessions', 'POST', { ...options, paused: target.paused }) }
-        catch (failure) {
-          const denied = failure as { statusCode?: number; code?: number; message?: string }
-          if (!current(target)) throw cancelled()
-          if (denied.statusCode !== 403 || denied.code !== 10003 || denied.message !== '请先加入房间') throw failure
-          const restored = await dependencies.recoverRoom(options.roomId)
-          if (!current(target)) throw cancelled()
-          if (!restored) { stop(); return null }
-          result = await dependencies.request('/TourAudioSessions', 'POST', { ...options, paused: target.paused })
-        }
+        const result = await createWithRepair(target)
+        if (!result) { if (current(target)) stop(); return null }
         if (typeof result.sessionId !== 'string' || !result.sessionId) throw Error('持续讲解会话返回无效')
         target.id = result.sessionId
         if (!current(target)) { revoke(target); throw cancelled() }
         target.url = dependencies.mediaUrl(result.mediaUrl)
         if (!accept(target, result.state)) throw cancelled()
         target.pending = null
-        if (!target.paused && !target.held) await play(target)
+        if (!target.paused && !target.held) play(target)
         publish()
         schedule()
         return target.state
@@ -279,6 +332,13 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
   function control(command: string, values: object = {}): Promise<TourAudioState | null> {
     const target = owner
     if (!target || !current(target)) return Promise.resolve(null)
+    const { media, connection, state } = target
+    // 暂停和提问按播放器的实际位置保存断点，避免落回上一轮轮询的位置。
+    if (['pause', 'hold', 'reconnect'].includes(command) && media && !target.mediaError
+      && state?.status === 'streaming' && state.streamId && state.streamId !== target.previousStream
+      && Number.isFinite(media.currentTime) && media.currentTime > 0) {
+      values = { ...values, streamId: state.streamId, mediaTimeSeconds: media.currentTime }
+    }
     if (command === 'pause') target.paused = true
     if (command === 'resume') target.paused = false
     if (command === 'hold') target.held = true
@@ -292,6 +352,9 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     const run = async () => {
       if (target.pending) await target.pending
       if (!current(target)) throw cancelled()
+      if (command === 'ack' && (intent !== target.intent || target.mediaError || target.media !== media
+        || connection !== target.connection || media?.paused || target.state?.streamId !== state?.streamId
+        || target.state?.status !== 'streaming')) throw cancelled()
       if (['realign', 'resume', 'release', 'reconnect'].includes(command) && intent !== target.intent) throw cancelled()
       const result = await dependencies.request<TourAudioState>(`${path(target)}/control`, 'POST', {
         ...values, command, requestId: `h5_${Date.now()}_${++requestSequence}`,
@@ -305,8 +368,7 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     target.commands = operation.catch(() => {})
     return operation.catch(failure => {
       if (current(target) && !isTourAudioCancelled(failure)) {
-        const missing = failure as { statusCode?: number; code?: number }
-        if (missing.statusCode === 404 || missing.code === 10004) stop()
+        if (sessionMissing(failure)) stop()
         error = failure instanceof Error ? failure.message : '讲解操作失败，请重试'
         publish()
       }
@@ -323,7 +385,7 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     if (!state || !current(target) || intent !== target.intent || target.paused || target.held) return
     await control('reconnect')
     if (current(target) && intent === target.intent && !target.paused && !target.held) {
-      await play(target)
+      play(target)
     }
   }
 
@@ -348,6 +410,19 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     return pending
   }
 
+  function checkProgress(target: Owner) {
+    const media = target.media
+    if (!media || !foreground || target.paused || target.held || blocked) return
+    if (target.mediaError && target.mediaError !== stalledMessage) return
+    if (media.currentTime > target.mediaTime) {
+      target.progressAt = Date.now()
+      target.mediaTime = media.currentTime
+      target.mediaError = ''
+    } else if (Date.now() - target.progressAt >= 20000) {
+      target.mediaError = stalledMessage
+    }
+  }
+
   function refresh(): Promise<void> {
     if (refreshPending) return refreshPending
     const target = owner
@@ -355,16 +430,18 @@ export function createTourAudioSession(dependencies: TourAudioDependencies) {
     let pending!: Promise<void>
     pending = (async () => {
       try {
+        const media = target.media, intent = target.intent
         const state = await dependencies.request<TourAudioState>(path(target), 'GET')
+        if (current(target)) checkProgress(target)
         if (!accept(target, state)) return
-        const media = target.media
-        if (media && !media.paused && !target.paused && !target.held && state.streamId !== target.previousStream && Number.isFinite(media.currentTime) && media.currentTime > 0) {
+        if (media && media === target.media && intent === target.intent && !target.mediaError && !media.paused
+          && !target.paused && !target.held && state.status === 'streaming' && state.streamId
+          && state.streamId !== target.previousStream && Number.isFinite(media.currentTime) && media.currentTime > 0) {
           await control('ack', { mediaTimeSeconds: media.currentTime, streamId: state.streamId })
         }
       } catch (failure) {
         if (current(target) && !isTourAudioCancelled(failure)) {
-          const missing = failure as { statusCode?: number; code?: number }
-          if (missing.statusCode === 404 || missing.code === 10004) stop()
+          if (sessionMissing(failure)) stop()
           error = failure instanceof Error ? failure.message : '讲解连接失败，请重试'
           publish()
         }

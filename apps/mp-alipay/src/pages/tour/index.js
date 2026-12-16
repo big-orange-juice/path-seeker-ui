@@ -24,6 +24,7 @@ const { formatRoomMessage } = require('../../shared/translation-room-messages');
 const { DEFAULT_APPROACH_POLICY, isUsableLocation, metersBetween } = require('../../shared/geo-range');
 const arrivalMessages = require('../../core/arrival-messages');
 const driverMessages = require('../../core/driver-messages');
+const meMessages = require('../../core/me-messages');
 const followAudio = require('../../core/follow-audio');
 const visitLanguage = require('../../core/visit-language');
 const routeLocationKeys = { 'off-route': 'locationRouteEstimate', jump: 'locationRouteEstimate', ambiguous: 'locationRouteAmbiguous' };
@@ -125,7 +126,7 @@ Page({
   async ensureServerAudio(startStageId = '', requireIntent = false, recoverMembership = true, rebuildForRetry = false, repairLanguage = false) {
     const readiness = this.serverAudioReadiness();
     if (readiness.code !== 'ready') { this.applyServerReadiness(readiness); return null; }
-    if (this._asking || this.data.chatOpen) { this.setData({ followStatus: '问答中，讲解暂歇' }); return null; }
+    if (this._asking || this.data.chatOpen) { this.setData({ followStatus: this.data.followCopy.asking }); return null; }
     if (startStageId && this.driverManaged()) return null;
     const action = startStageId || requireIntent ? this._serverAction = {} : null;
     if (action) { this._serverExtraRequest = null; audio.stop('tour-extra'); }
@@ -199,14 +200,14 @@ Page({
     if (value.active) this._serverSession = true;
     if (value.pausedIntent && this._serverExtraRequest) { this._serverExtraRequest = null; audio.stop('tour-extra'); }
     const state = value.state, visit = this.data.visit, route = this.data.route;
-    const interruptionNotice = this.data.driverManaged && interruption.canRetryFollowing() ? '语音或通话结束后，可点击重新连接'
-      : interruption.snapshot().active ? '其他应用正在使用音频，讲解已暂停' : '音频已暂停，请点击重新连接继续收听';
+    const interruptionNotice = this.data.driverManaged && interruption.canRetryFollowing() ? followCopy.afterCall
+      : interruption.snapshot().active ? followCopy.inUse : followCopy.resume;
     if (!state) {
       const readiness = this.serverAudioReadiness();
       if (['room-ended', 'room-reconnecting'].includes(readiness.code)) { this.applyServerReadiness(readiness); return; }
       if (value.active && interruption.blocked()) { this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: '', paused: true, followStatus: interruptionNotice }); return; }
-      this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: value.error || '',
-        followStatus: value.retrySeconds ? value.retrySeconds + followCopy.retry : value.creating ? followCopy.connect : value.error ? followCopy.failed : this.serverAudioReadiness().message || '讲解尚未连接' });
+      this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: value.error || '', audioLag: 0, audioLagText: '',
+        followStatus: value.retrySeconds ? value.retrySeconds + followCopy.retry : value.creating ? followCopy.connect : value.error ? followCopy.failed : readiness.message || followCopy.offline });
       return;
     }
     if (!visit || !route || state.visitId !== visit.visitId || state.routeId !== route.id) return;
@@ -229,13 +230,16 @@ Page({
       && state.schedulerStatus === 'waiting-next-arrival' && typeof state.replayableStageId === 'string'
       && typeof state.streamId === 'string' && state.streamId && (!audible.kind || audible.kind === 'silence')
       && this.data.stops.find(stop => stop.id === state.replayableStageId);
-    const followStatus = interruption.blocked() ? interruptionNotice : value.recovering ? followCopy.recovering : value.error || state.error ? followCopy.interrupted : value.pausedIntent ? followCopy.paused : value.heldIntent ? this._serverExtraRequest ? '正在播放视频' : '问答中，讲解暂歇'
-      : !healthy ? followCopy.connect : ['idle', 'room', 'route'].includes(audible.kind) ? followCopy[audible.kind] : followAudio.waitingStatus(state, followCopy);
+    const followStatus = interruption.blocked() ? interruptionNotice : value.recovering ? followCopy.recovering : value.error || state.error ? followCopy.interrupted : value.pausedIntent ? followCopy.paused : value.heldIntent ? this._serverExtraRequest ? followCopy.video : followCopy.asking
+      : !healthy ? followCopy.connect : ['idle', 'room', 'route'].includes(audible.kind) ? followCopy[audible.kind]
+        : followAudio.waitingStatus(state, followCopy, this.data.stops[this.data.stops.length - 1]);
+    const audioLag = Math.round(value.lagSeconds || 0);
     this._userPaused = value.pausedIntent || !!(owns && playback.nativePaused);
     this.setData({ visit: nextVisit, sequence, queuedCount: sequence.filter(item => item.status === 'queued').length,
       playing: !!(healthy && ['route', 'room', 'idle'].includes(audible.kind)), followStatus,
       replayableStageId: replayable ? replayable.id : '', replayableName: replayable ? replayable.name : '',
-      audioCreating: false, audioRecovering: value.recovering, audioLag: Math.round(value.lagSeconds || 0),
+      audioCreating: false, audioRecovering: value.recovering, audioLag,
+      audioLagText: audioLag > 5 ? formatRoomMessage(followCopy.buffer, { seconds: audioLag }) : '',
       paused: interruption.blocked() || value.pausedIntent || value.heldIntent || !!(owns && playback.nativePaused), playingStopId: audibleStage,
       timeLabel: ui.clock(time), durationLabel: ui.clock(duration), hasDuration: duration > 0,
       progress: duration > 0 ? Math.max(0, Math.min(100, time / duration * 100)) : 0,
@@ -329,7 +333,7 @@ Page({
       language: this.data.locale, roomLanguage: translation.snapshot().language, tourStage: this.data.tourStage, following: !!this.data.locationEnabled, screenOffListening: backgroundListening.enabled(),
       busy: !!this.data.busy, loading: !!this.data.loading, asking: !!(this._asking || this.data.chatOpen),
       automaticRetryBlocked: !!(this.serverAudioEnabled() && this._serverFailedKey === this.serverAudioKey()) };
-    my.setClipboard({ text: JSON.stringify(report, null, 2), success: () => my.showToast({ content: '已复制诊断记录，不含登录凭证和音频地址', type: 'none' }) });
+    my.setClipboard({ text: JSON.stringify(report, null, 2), success: () => my.showToast({ content: this.data.followCopy.copied, type: 'none' }) });
   },
   syncServerPreferences() {
     if (!this.serverAudioEnabled() || !tourAudio.active()) return;
@@ -360,7 +364,7 @@ Page({
   me() { my.navigateTo({ url: '/pages/me/index' }); },
   postcard() { const stop = this.data.stop; if (!stop || !stop.experience || !stop.experience.enabled) return; const visit = this.data.visit; if (!visit) { my.showToast({ content: '请先开始本条路线的游览', type: 'none' }); return; } audio.pause(); my.navigateTo({ url: '/pages/postcards/index?routeId=' + encodeURIComponent(this.data.route.id) + '&stageId=' + encodeURIComponent(stop.id) + '&visitId=' + encodeURIComponent(visit.visitId) }); },
   translationRoom() { translation.prepareEntry(this.data.locale); my.navigateTo({ url: '/pages/translation-room/index' }); },
-  data: { mapToolsOpen: false, driverAligning: false, mapSkew: 0, mapSettings: { enableBuilding: 1, tiltGesturesEnabled: 1, rotateGesturesEnabled: 1 }, messages: Object.assign({}, tourMessages('zh'), arrivalMessages('zh')), arrivalCandidate: null, arrivalCountdown: '', tourStage: 'language', contentOpen: false, queueOpen: false, destinationName: '', sequence: [], queuedCount: 0, lockContent: false, locales, localeIndex: 0, locale: 'zh', destinations: [], destinationIndex: 0, routes: [], search: '', route: null, stops: [], stop: null, stopIndex: 0, guides: [], guideIndex: 0, chapters: [], visit: null, browsing: true, selectionMode: 'preview', busy: false, loading: false, error: '', audioError: '', playing: false, paused: false, playingStopId: '', canPlayStop: false, hasDuration: false, timeLabel: '0:00', durationLabel: '0:00', progress: 0, itemTitle: '', autoplay: false, skipExtra: false, locationEnabled: false, following: false, showRoute: true, locationNote: tourMessages('zh').locationHint, candidates: [], recording: false, transcribing: false, cancelRecording: false, map: { longitude: 116.383, latitude: 39.937, markers: [], polyline: [], includePoints: [] } },
+  data: { followCopy: followAudio.copy('zh'), mapToolsOpen: false, driverAligning: false, mapSkew: 0, mapSettings: { enableBuilding: 1, tiltGesturesEnabled: 1, rotateGesturesEnabled: 1 }, messages: Object.assign({}, tourMessages('zh'), arrivalMessages('zh')), arrivalCandidate: null, arrivalCountdown: '', tourStage: 'language', contentOpen: false, queueOpen: false, destinationName: '', sequence: [], queuedCount: 0, lockContent: false, locales, localeIndex: 0, locale: 'zh', destinations: [], destinationIndex: 0, routes: [], search: '', route: null, stops: [], stop: null, stopIndex: 0, guides: [], guideIndex: 0, chapters: [], visit: null, browsing: true, selectionMode: 'preview', busy: false, loading: false, error: '', audioError: '', playing: false, paused: false, playingStopId: '', canPlayStop: false, hasDuration: false, timeLabel: '0:00', durationLabel: '0:00', progress: 0, itemTitle: '', autoplay: false, skipExtra: false, locationEnabled: false, following: false, showRoute: true, locationNote: tourMessages('zh').locationHint, candidates: [], recording: false, transcribing: false, cancelRecording: false, map: { longitude: 116.383, latitude: 39.937, markers: [], polyline: [], includePoints: [] } },
   onLoad(query = {}) { this._rev = 0; this._visible = true; this._asking = false; this._dismissedCandidates = new Set(); this._arrivalLogged = new Set(); this._arrivalPreviousFix = null; this._launch = { list: query.view === 'routes', routeId: typeof query.routeId === 'string' ? query.routeId : '', routeCode: typeof query.routeCode === 'string' ? query.routeCode : '', destinationId: typeof query.destinationId === 'string' ? query.destinationId : '', locale: locales.some(l => l.value === query.lang) ? query.lang : '' }; this.setData({ messages: Object.assign({}, tourMessages('zh'), arrivalMessages('zh')), arrivalCandidate: null, arrivalCountdown: '', tourStage: 'language', contentOpen: false, sequence: [], queuedCount: 0, lockContent: false, chatOpen: false, immersive: false, mapScale: 15, mapRotation: 0, mapSkew: 0 }); this.initialize(); },
   onShow() {
     this.setData({ screenOffListening: backgroundListening.enabled() });
@@ -486,10 +490,13 @@ Page({
     if (this.data.locationEnabled) this.watchLocation();
   },
   applyLocale(locale) {
-    const messages = Object.assign({}, tourMessages(locale), arrivalMessages(locale), driverMessages(locale));
+    const { me, createPostcard } = meMessages(locale);
+    const messages = Object.assign({}, tourMessages(locale), arrivalMessages(locale), driverMessages(locale), { me, createPostcard });
+    const followCopy = followAudio.copy(locale);
     const locationNote = this.data.locationEnabled && this._fix ? this._fix.accuracy > 65 ? messages.locationUnknown : formatRoomMessage(messages.locationAccuracy, { accuracy: Math.round(this._fix.accuracy) }) : messages.locationHint;
-    this.setData({ locale, messages, localeIndex: Math.max(0, locales.findIndex(item => item.value === locale)), locationNote });
-    if (my.setNavigationBar) my.setNavigationBar({ title: messages.tourTitle });
+    this.setData({ locale, messages, followCopy, localeIndex: Math.max(0, locales.findIndex(item => item.value === locale)), locationNote,
+      ...(locale !== this.data.locale ? { followStatus: '', audioLag: 0, audioLagText: '' } : {}) });
+    if (this._visible !== false && my.setNavigationBar) my.setNavigationBar({ title: messages.tourTitle });
   },
   chooseRoute(event) { if (!this.data.busy && !this.data.loading) this.selectRoute(ui.dataset(event).id); },
   async selectRoute(id, restoreJourney = false) {
@@ -782,7 +789,7 @@ Page({
     const enabled = !backgroundListening.enabled();
     backgroundListening.setEnabled(enabled);
     this.setData({ screenOffListening: backgroundListening.enabled() });
-    my.showToast({ content: enabled ? '已开启后台播放，息屏或切换其他 App 也会继续播放' : '已关闭后台播放，息屏或切换其他 App 后暂停', type: 'none' });
+    my.showToast({ content: enabled ? this.data.followCopy.backgroundOn : this.data.followCopy.backgroundOff, type: 'none' });
   },
   alignDriverPosition() {
     const pending = this._driverAlignment, visit = this.data.visit, room = translation.snapshot().room;

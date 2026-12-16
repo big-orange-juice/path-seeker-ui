@@ -27,7 +27,17 @@ test('background playback keeps the existing toggle and remembers the selection'
   assert.equal(page.data.screenOffListening, true);
   const template = fs.readFileSync(path.resolve(__dirname, '../dist/pages/tour/index.axml'), 'utf8');
   assert.match(template, /onTap="toggleScreenOffListening"/);
-  assert.match(template, /aria-label="后台播放"/);
+  assert.match(template, /aria-label="{{followCopy\.background}}"/);
+  assert.match(template, /<text>{{followCopy\.background}}<\/text>/);
+  assert.equal(page.data.followCopy.background, '后台播放');
+  let notice;
+  fixture.my.showToast = options => { notice = options.content; };
+  page.applyLocale('en');
+  assert.equal(page.data.followCopy.background, 'Background playback');
+  page.toggleScreenOffListening();
+  assert.match(notice, /pause when you lock/);
+  page.toggleScreenOffListening();
+  assert.match(notice, /keep playing/);
   assert.doesNotMatch(template, /息屏收听/);
   assert.doesNotMatch(template, /onTap="returnToNow"/);
 });

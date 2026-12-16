@@ -29,7 +29,12 @@ export function useDriverTour(journey: ReturnType<typeof useTourJourney>, room: 
   const session = createTourAudioSession({
     request: tourAudioRequest, mediaUrl: tourAudioMediaUrl, account: getAccessToken, audio: () => new Audio(),
     publish: value => { playback.value = value }, claim: focus.claim, release: focus.release,
-    recoverRoom: room.recoverRoom,
+    recoverRoom: room.recoverRoom, syncTourLanguage: room.syncTourLanguage,
+    onFinished(roomId, state) {
+      if (!alive || options.value?.roomId !== roomId || options.value.visitId !== state.visitId) return
+      journey.applyServerPlayback(state.visit, state.visit.currentStageId, state.queue)
+      if (room.room.value?.roomId === roomId && !room.room.value.isHost) void room.leave()
+    },
   })
   const playback = shallowRef(session.snapshot())
   const options = computed<TourAudioOptions | null>(() => {
