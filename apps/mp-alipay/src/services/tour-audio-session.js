@@ -43,7 +43,8 @@ function visitFinished(state) {
   return !!state && (state.playbackFinished || !!state.visit && [2, 3].includes(state.visit.status));
 }
 function snapshot() { const owner = session || pending, state = session && session.state || null, playback = audio.snapshot(); return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state, visitFinished: visitFinished(state),
-  context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId, language: owner.options.language } : null,
+  context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId,
+    language: owner.options.language, startStageId: owner.options.startStageId } : null,
   audible: audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
   canReconnectAfterReturn: !!(owner && owner.canReconnectAfterReturn), retrySeconds: pending && pending.retrySeconds || 0,
   recovering: !!(session && session.recovering), lagSeconds: state && playback.live ? Math.max(0, state.mediaTimeSeconds - playback.time) : 0,

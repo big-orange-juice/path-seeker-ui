@@ -206,6 +206,179 @@ test('a preference changed during a subscription write still resumes the audible
   assert.equal(create[1].options.data.startStageId, ids[1]);
 });
 
+test('switching again during stream creation keeps the original audible stop and discards the late stream', async context => {
+  const { h: fixture, p: page, change, prepare, req, stream, service, nextStream } = await setup(context, true);
+  page.onHide();
+  const first = change('en');
+  await prepare('en');
+  req('/subscription').ok();
+  await first;
+  const english = nextStream();
+  assert.equal(english.options.data.startStageId, ids[1]);
+  const second = change('ja');
+  await prepare('ja');
+  req('/subscription').ok();
+  await second;
+  english.ok(stream('2', 'en'));
+  await tick();
+  const creates = fixture.requests.filter(request => request.options.url.endsWith('/TourAudioSessions'));
+  assert.equal(creates.length, 3);
+  assert.equal(creates[2].options.data.language, 'ja');
+  assert.equal(creates[2].options.data.startStageId, ids[1]);
+  creates[2].ok(stream('3', 'ja'));
+  await tick();
+  assert.equal(service.snapshot().sessionId, '3');
+  assert.equal(page.data.playingStopId, ids[1]);
+  assert.equal(page.data.stop.name, 'ja1');
+});
+
+for (const mode of ['route', 'room', 'waiting']) test('switching again before the first media timeline: ' + mode, async context => {
+  const { h, p, change, prepare, req, stream, nextStream } = await setup(context, true, mode === 'waiting');
+  p.onHide();
+  const first = change('en');
+  await prepare('en');
+  req('/subscription').ok();
+  await first;
+  const english = stream('2', 'en');
+  Object.assign(english.state, { status: 'ready', streamId: '', timeline: [], roomAudioPlaying: mode === 'room',
+    itemTimeSeconds: 0, mediaTimeSeconds: 0, queue: [{ stageId: ids[1], status: 'playing' }] });
+  const create = nextStream();
+  assert.equal(create.options.data.startStageId, mode === 'waiting' ? null : ids[1]);
+  create.ok(english);
+  await tick();
+  const second = change('ja');
+  await prepare('ja');
+  req('/subscription').ok();
+  await second;
+  await tick();
+  const latest = h.requests.filter(r => r.options.url.endsWith('/TourAudioSessions')).at(-1);
+  assert.equal(latest.options.data.language, 'ja');
+  assert.equal(latest.options.data.startStageId, mode === 'route' ? ids[1] : null);
+});
+
+test('changing language during rejoin checks capacity before replacing the visit or its stream', async context => {
+  const { h: fixture, p: page, change, prepare, req, tr: translation, service, storage } = await setup(context, true);
+  const room = translation.snapshot().room;
+  page.onHide();
+  translation.suspend();
+  const reconnect = translation.resume();
+  const join = req('/join');
+  const switching = change('en');
+  await prepare('en');
+  assert.equal(join.aborted, false);
+  join.ok(room);
+  await reconnect;
+  translation.event({ type: 'subscription.ready', targetLanguage: 'zh-CN', payload: { room } });
+  await tick();
+  const subscription = req('/subscription');
+  assert.equal(subscription.options.data.targetLanguage, 'en');
+  subscription.options.success({ status: 400, data: { code: 10001, message: '每个房间最多同时收听三种语言' } });
+  await switching;
+  assert.equal(translation.snapshot().language, 'zh-CN');
+  assert.equal(fixture.load('services/room-recovery').read().language, 'zh-CN');
+  assert.equal(storage.read('locale'), 'zh');
+  assert.equal(page.data.locale, 'zh');
+  assert.equal(service.snapshot().sessionId, '1');
+  assert.equal(fixture.requests.filter(request => request.options.url.endsWith('/join')).length, 1);
+});
+
+test('a delayed room handshake after language confirmation still resumes the same stop once', async context => {
+  const { h, p, change, prepare, req, tr, service, nextStream, stream } = await setup(context, true);
+  const room = tr.snapshot().room;
+  p.onHide();
+  tr.suspend();
+  const reconnect = tr.resume();
+  const switching = change('en');
+  await prepare('en');
+  req('/join').ok(room);
+  await reconnect;
+  await tick();
+  req('/subscription').ok();
+  await switching;
+  p.onShow();
+  tr.event({ type: 'subscription.ready', targetLanguage: 'zh-CN', payload: { room } });
+  tr.event({ type: 'subscription.changed', targetLanguage: 'en', payload: { room } });
+  await tick();
+  const create = nextStream();
+  assert.equal(create.options.data.startStageId, ids[1]);
+  create.ok(stream('2', 'en'));
+  await tick();
+  assert.equal(tr.snapshot().language, 'en');
+  assert.equal(service.snapshot().sessionId, '2');
+  assert.equal(p.data.playingStopId, ids[1]);
+  assert.equal(h.requests.filter(request => request.options.url.endsWith('/subscription')).length, 1);
+});
+
+for (const platform of ['iOS', 'Android']) test(platform + ' restores English on membership loss, follows the next arrival and leaves once', async context => {
+  const { h, p, tr, change, prepare, req, service, stream, nextStream, visit } = await setup(context, true);
+  h.my.getSystemInfoSync = () => ({ platform });
+  const room = tr.snapshot().room;
+  p.onHide();
+  const switching = change('en');
+  await prepare('en');
+  req('/subscription').ok();
+  await switching;
+  p.onShow();
+  nextStream().options.success({ status: 403, data: { code: 10003, message: '请使用已加入房间的游客账号开始收听' } });
+  await tick();
+  const join = req('/join');
+  assert.equal(join.options.data.targetLanguage, 'en');
+  assert.equal(join.options.data.code, room.code);
+  join.ok(room);
+  await tick();
+  tr.event({ type: 'subscription.ready', targetLanguage: 'en', payload: { room } });
+  await tick();
+  const creates = h.requests.filter(r => r.options.url.endsWith('/TourAudioSessions'));
+  assert.equal(creates.length, 3);
+  const data = creates[2].options.data;
+  assert.deepEqual([data.roomId, data.visitId, data.language, data.startStageId, data.following], [roomId, visitId, 'en', ids[1], true]);
+  const english = stream('3', 'en');
+  creates[2].ok(english);
+  await tick();
+  assert.equal(p.data.playingStopId, ids[1]);
+  assert.equal(p.data.playing, true);
+  assert.equal(p.data.audioError, '');
+  const next = { ...english.state, revision: 2, stageId: ids[2], itemId: 'en2',
+    visit: { ...visit, currentStageId: ids[2], completedStageIds: ids.slice(0, 2), visitedStageIds: ids } };
+  const refresh = async state => {
+    const pending = service.refresh();
+    req('/TourAudioSessions/3').ok(state);
+    await pending;
+  };
+  await refresh(next);
+  assert.equal(p.data.stop.name, 'en2');
+  assert.equal(p.data.playing, true);
+  await refresh({ ...next, revision: 3, playbackFinished: true, visit: { ...next.visit, status: 2, completedStageIds: ids } });
+  await tick();
+  assert.equal(tr.snapshot().room, null);
+  assert.equal(service.active(), false);
+  assert.equal(h.requests.filter(r => r.options.url.endsWith('/join')).length, 1);
+  assert.equal(h.requests.filter(r => r.options.url.endsWith('/leave')).length, 1);
+});
+
+test('a failed rejoin keeps the old tour and preferences while a later recovery can succeed', async context => {
+  const { p, change, prepare, req, tr, service, storage } = await setup(context, true);
+  const room = tr.snapshot().room;
+  p.onHide();
+  tr.suspend();
+  const reconnect = tr.resume();
+  const switching = change('en');
+  await prepare('en');
+  req('/join').reject({ errorMessage: 'offline' });
+  await Promise.all([reconnect, switching]);
+  assert.equal(p.data.locale, 'zh');
+  assert.equal(storage.read('locale'), 'zh');
+  assert.equal(p.data.loading, false);
+  const retry = tr.resume();
+  const join = req('/join');
+  assert.equal(join.options.data.targetLanguage, 'zh-CN');
+  join.ok(room);
+  await retry;
+  tr.event({ type: 'subscription.ready', targetLanguage: 'zh-CN', payload: { room } });
+  assert.equal(service.snapshot().sessionId, '1');
+  assert.equal(tr.snapshot().reconnecting, false);
+});
+
 test('late capacity refusal leaves the page, preference, active audio and room unchanged', async t => {
   const { p, change, prepare, req, service, tr, storage, audio } = await setup(t, true);
   p.onHide();

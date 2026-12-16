@@ -53,15 +53,26 @@ async function prepare(route, locale, stops, unavailable) {
   return { detail, ordered, cards, sibling: siblings[0] };
 }
 
+function resumeKey(page) {
+  const readiness = page.serverAudioReadiness();
+  return ['ready', 'room-reconnecting'].includes(readiness.code) ? page.serverAudioKey() : '';
+}
+
 function playbackTarget(page, ordered, locale) {
   const stream = sessions.snapshot(), local = audio.snapshot();
   const paused = !!(page._userPaused || stream.pausedIntent || page.data.paused);
   // 等车夫定位或播实时翻译时播放器也在运行，不能把地图选中站当成正在讲解的站。
   const pending = page._languageResume;
-  const carried = pending && page.serverAudioEnabled() && pending.key === page.serverAudioKey() && pending.stageId;
+  const state = stream.state;
+  // 会话已创建但首段音频尚未返回时，只接续请求中明确指定的站点。
+  const starting = state && state.status === 'ready' && !state.streamId && !stream.audible
+    && !state.roomAudioPlaying && !state.held && !state.paused && !state.preview
+    && stream.context && stream.context.startStageId === state.stageId && state.stageId;
+  const carried = starting || pending && pending.key === resumeKey(page) && pending.stageId;
   const playing = !paused && (carried || local.owner === 'tour' && local.playing);
   const selected = page.data.stop && page.data.stop.id;
-  const stage = stream.active ? stream.audible && stream.audible.kind === 'route' && stream.audible.stageId
+  const stage = stream.creating || starting ? carried
+    : stream.active ? stream.audible && stream.audible.kind === 'route' && stream.audible.stageId
     : carried || playing && selected;
   const index = ordered.findIndex(stop => stop.id === (stage || selected));
   const available = index >= 0 && (!stage || tour.narrations(ordered[index], locale).some(n => (n.chapters || []).some(c => c.audioUrl)));
@@ -127,7 +138,8 @@ function switchLanguage(page, locale) {
     storage.write(storage.scoped(page._user, 'route'), route.id);
     visits.remember(current, detail.route);
     if (page.data.tourStage === 'navigation' && available && playing && stage && !(current.completedStageIds || []).includes(stage)) {
-      if (page.serverAudioEnabled()) page._languageResume = { key: page.serverAudioKey(), stageId: stage };
+      const key = resumeKey(page);
+      if (key) page._languageResume = { key, stageId: stage };
       else if (!stream.active) page._pendingPlayback = { key: page.contextKey(), automatic: false };
     }
   })().finally(() => {

@@ -42,7 +42,27 @@ $env:AUDIO_PROBE_FFMPEG = (Get-Command ffmpeg.exe).Source
 dotnet test CulturalTourismSystem.ApiTests --no-restore --filter 'FullyQualifiedName~Language_switch_|FullyQualifiedName~TranslationRoomMediaTests|FullyQualifiedName~Driver_arrivals_play_two_real_mp3|FullyQualifiedName~Tour_creation_throttles|FullyQualifiedName~Media_handoff_waits|FullyQualifiedName~Reconnect_requeues_unacknowledged|FullyQualifiedName~Missing_required_audio|FullyQualifiedName~Hold_and_room_speech|FullyQualifiedName~Shared_room_decode'
 ```
 
+## 追加回归 · 四人同房听英文与断线恢复
+
+前端基线 `244b26f` 加本轮本地修复，后端 `6a087e8`。仅在本机验证，未发布。以下情况可以在测试中复现，尚无证据把某一项认定为 12 月 15 日两台手机无声的直接原因。
+
+| 触发条件 | 修复后的行为 |
+| --- | --- |
+| 游客在服务端两次房间成员检查之间掉线 | 小程序识别两种成员失效提示，尝试恢复原房间。其他权限错误不会触发重新入房 |
+| 入房后再次收到相同的成员失效错误 | 同一次自动恢复只重新入房一次。持续失败显示错误，游客仍可手动重试 |
+| 切语言时正在重新入房 | 等原入房请求完成，再提交个人订阅。超出三种语言上限时保留原偏好和原讲解 |
+| 在新的音频会话创建中，或已就绪但首段音频尚未返回时再次换语言 | 沿用原讲解的起播站点。等车夫到站或车夫讲话时，不把地图选中的站点当作讲解起点 |
+| 语言订阅成功后房间连接确认晚到 | 记住同一房间、行程和语言的待播站点，恢复后只创建一次新讲解 |
+
+小程序执行 `pnpm test:mp-alipay`，从 708 项增加至 719 项，全部通过，0 跳过。包含 24 项行程语言测试。iOS、Android 用例使用模拟的小程序 API 和服务响应。
+
+后端专项共 175 项。首轮末站确认用例在等待音频时间推进时超时，单独复测、整组复测和后续重复测试均通过，首次超时原因未确定。整组复测通过 171 项，另 3 项原生编码和 1 项定位持久化使用本机 LAME、FFmpeg 和临时 PostgreSQL 逐项补跑通过。
+
+另用本机房间服务和讲解服务连续跑 5 轮四人两站联测。两人直接选英文，两人从中文切到英文。首站完成后，测试程序让后两人离房，确认媒体请求被拒绝，再用原行程重新加入。前两人的音频连接保持不变。每轮四路 MP3 解码后均检出第一站 660 Hz 和第二站 1100 Hz 测试音，四人均确认完成两站，显式离房后剩余 0 人。车夫位置、路线与音源由测试程序提供，小程序自动离房由客户端用例另行验证。
+
 ## 尚需体验版真机确认
+
+建议先让四台设备同时听英文，连续听完两个站点并确认扬声器实际出声，再做以下混听与中断测试。
 
 1. 两台 iPhone 与两台 Android 加入同一车夫房间，开始同一路线并开启跟随。各选一台在讲解中切英文，另两台保持中文，逐台听辨当前站和下一站。
 2. 在到站前后连续切换中、英、日，检查以最后一次选择为准、站点正确、行程未重置。房间已有三种语言时尝试加入第四种，检查提示和原语言播放。

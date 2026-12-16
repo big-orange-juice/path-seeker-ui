@@ -174,6 +174,13 @@ function disconnect(preserveRecovery = false) {
 async function applyPreference(language, { deferAudioStop = false } = {}) {
   if (!state.room || state.room.isHost) return;
   const target = roomLocale(language);
+  if (deferAudioStop && state.reconnecting && desired && !connection) {
+    const roomId = state.room.roomId, account = auth.version();
+    if (foreground) await (pendingJoin || resume(false));
+    if (account !== auth.version() || !state.room || state.room.roomId !== roomId || ['closed', 'draining'].includes(state.room.status))
+      throw Object.assign(Error('订阅已变更'), { cancelled: true });
+    if (!connection) throw Error('正在恢复讲解连接，请连接后再切换语言');
+  }
   if (state.reconnecting && desired && !connection) {
     if (!deferAudioStop && target !== state.language) tourAudio.stop();
     desired = Object.assign({}, desired, { language: target });

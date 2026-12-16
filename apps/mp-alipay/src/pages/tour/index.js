@@ -131,6 +131,7 @@ Page({
     if (action) { this._serverExtraRequest = null; audio.stop('tour-extra'); }
     if (!this._serverSubscription) this._serverSubscription = tourAudio.subscribe(value => this.applyServerAudio(value));
     const key = this.serverAudioKey(), user = this._user, rev = this._rev;
+    if (action && recoverMembership && !repairLanguage) this._membershipRecoveryKey = '';
     const options = this.serverAudioOptions(startStageId), accountVersion = auth.version();
     // 跟随时只允许换语种接续刚才正在播放的站点，不能借手动浏览切站。
     const resume = this._languageResume;
@@ -147,6 +148,7 @@ Page({
       const operation = tourAudio.start(options, { rebuildForRetry }), intended = tourAudio.captureIntent();
       const state = await operation;
       if (!current() || !state || tourAudio.snapshot().sessionId !== state.sessionId || (startStageId || requireIntent) && !intended()) throw Object.assign(Error('讲解会话已变更'), { cancelled: true });
+      this._membershipRecoveryKey = '';
       this._serverFailedKey = ''; this._pendingPlayback = null; this._pendingFinish = '';
       if (this._languageResume === resume) this._languageResume = null;
       this.clearArrivalPrompt(); this._dwell = null; this._driverAlignment = null;
@@ -157,7 +159,10 @@ Page({
       if (!error.cancelled && current() && !repairLanguage && error.message === '收听语言与房间订阅不一致，请先切换房间语言') {
         return this.ensureServerAudio(startStageId, requireIntent, recoverMembership, rebuildForRetry, true);
       }
-      if (!error.cancelled && current() && recoverMembership && error.status === 403 && error.code === 10003 && error.message === '请先加入房间') {
+      if (!error.cancelled && current() && recoverMembership && this._membershipRecoveryKey !== key
+        && error.status === 403 && error.code === 10003
+        && ['请先加入房间', '请使用已加入房间的游客账号开始收听'].includes(error.message)) {
+        this._membershipRecoveryKey = key;
         await translation.recoverRoom(options.roomId);
         if (translation.snapshot().room && translation.snapshot().room.roomId === options.roomId && this.serverAudioReadiness().code === 'room-ended') {
           this.applyServerReadiness(this.serverAudioReadiness()); return null;

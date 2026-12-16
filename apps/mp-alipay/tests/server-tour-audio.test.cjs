@@ -1372,14 +1372,15 @@ test('missing a room closure in background resolves membership rejection as a no
   assert.equal(fixture.requests.length, 2);
 });
 
-test('expired membership rejoins an open room before retrying audio instead of declaring it closed', async context => {
+for (const message of ['请先加入房间', '请使用已加入房间的游客账号开始收听']) test('expired membership rejoins an open room before retrying audio: ' + message, async context => {
   const { fixture, page, translation } = setup(context, true);
   const room = { roomId, code: '12345678', status: 'waiting', isHost: false };
   translation.attach(room, 'zh');
   page.startNextSequence();
-  fixture.requests[0].options.success({ status: 403, data: { code: 10003, message: '请先加入房间' } });
+  fixture.requests[0].options.success({ status: 403, data: { code: 10003, message } });
   await tick();
   const join = fixture.requests[1];
+  assert.ok(join, 'the visitor must rejoin after losing membership');
   assert.match(join.options.url, /\/TranslationRooms\/join$/);
   join.ok(room); await tick();
   assert.equal(translation.snapshot().room.status, 'waiting');
@@ -1389,6 +1390,35 @@ test('expired membership rejoins an open room before retrying audio instead of d
   translation.event({ type: 'subscription.ready', payload: { room } });
   page.startNextSequence();
   assert.match(fixture.requests[2].options.url, /TourAudioSessions$/);
+});
+
+test('persistent media membership rejection only rejoins once until the visitor retries', async context => {
+  const { fixture, page, translation } = setup(context, true, true);
+  const room = { roomId, code: '12345678', status: 'live', isHost: false };
+  const ready = () => translation.event({ type: 'subscription.ready', payload: { room } });
+  translation.attach(room, 'zh');
+  ready();
+  page.onShow();
+  context.after(() => page.onUnload());
+  const rejectMedia = async () => {
+    const request = fixture.requests.at(-1);
+    assert.match(request.options.url, /TourAudioSessions$/);
+    request.options.success({ status: 403, data: { code: 10003, message: '请先加入房间' } });
+    await tick();
+  };
+  await rejectMedia();
+  const joins = () => fixture.requests.filter(request => request.options.url.endsWith('/join'));
+  assert.equal(joins().length, 1);
+  joins()[0].ok(room);
+  await tick();
+  ready();
+  await tick();
+  await rejectMedia();
+  assert.equal(joins().length, 1);
+  assert.equal(page.data.audioError, '请先加入房间');
+  page.retryAudio();
+  await rejectMedia();
+  assert.equal(joins().length, 2);
 });
 
 test('unrelated authorization failures remain errors and do not trigger a room rejoin', async context => {
