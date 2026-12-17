@@ -6,7 +6,7 @@ module.exports = {
   backgroundAudio: true,
   serverTourAudio: true,
   telemetry: true,
-  telemetryBuild: 'alipay-20261215-r2',
+  telemetryBuild: 'alipay-20261217-r4',
   audioContinuityProbe: true,
   routeCorrection: false,
   driverHostInApp: true,

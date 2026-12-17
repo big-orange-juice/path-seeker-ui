@@ -15,4 +15,8 @@ function audibleAt(state, playback, validStream = true) {
     contentKey: span.contentKey,
     itemTimeSeconds: Math.max(0, Math.min(span.duration || 0, span.itemStart + time - span.start)), itemDurationSeconds: span.duration || 0 };
 }
-module.exports = { audibleAt };
+function validClock(owner, playback) {
+  return !owner.timelineChanged && (owner.protocol !== 'hls'
+    || Number.isFinite(playback.time) && playback.time > 0 && playback.time >= (owner.mediaTime || 0));
+}
+module.exports = { audibleAt, validClock };

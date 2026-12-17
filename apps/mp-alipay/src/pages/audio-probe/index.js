@@ -3,8 +3,8 @@ const auth = require('../../services/auth');
 const http = require('../../services/http');
 const audio = require('../../services/audio');
 const translation = require('../../services/translation-session');
-const modes = ['manual', 'scheduled', 'finite'];
-const labels = ['手动触发 · 20 分钟', '定时触发 · 1 / 5 / 15 分钟', '有限文件对照 · 30 秒'];
+const modes = ['manual', 'scheduled', 'finite', 'hls'];
+const labels = ['手动触发 · 20 分钟', '定时触发 · 1 / 5 / 15 分钟', '有限文件对照 · 30 秒', 'HLS 直播 · 1 / 5 / 15 分钟'];
 const root = '/AudioContinuityProbe';
 Page({
   data: { labels, modeIndex: 0, busy: false, active: false, playing: false, sessionId: '', playerSeconds: 0, serverStatus: '', mediaSeconds: 0, sentBytes: 0, error: '', notice: '', eventsText: '' },
@@ -52,11 +52,13 @@ Page({
       if (!capabilities || !capabilities.enabled) throw Error('服务器尚未开启音频验证功能，请先完成后端部署');
       this.available();
       const mode = modes[this.data.modeIndex];
+      if (mode === 'hls' && !capabilities.hls) throw Error('当前服务器尚未支持 HLS 验证，请更新测试服务');
+      const resource = mode === 'hls' ? 'live\\.m3u8' : 'media\\.mp3';
       created = await http.post(root + '/sessions', { mode }, { public: true, headers: { Authorization: 'Bearer ' + auth.current().accessToken } });
       if (!valid() || auth.version() !== authVersion) { this.revoke(created); return; }
       this.available();
       if (!created || typeof created.sessionId !== 'string' || !/^[a-f0-9]{32}$/.test(created.sessionId)
-        || !new RegExp('^/AudioContinuityProbe/sessions/' + created.sessionId + '/media\\.mp3\\?ticket=[A-F0-9]{64}$').test(created.mediaPath)
+        || !new RegExp('^/AudioContinuityProbe/sessions/' + created.sessionId + '/' + resource + '\\?ticket=[A-F0-9]{64}$').test(created.mediaPath)
         || !new RegExp('^' + created.sessionId + ':[A-F0-9]{64}$').test(created.controlFragment)) throw Error('服务器返回的验证会话格式无效');
       this._run = Object.assign({}, created, { mode, authVersion, userId: user.userId });
       this._lastRun = this._run; this._events = []; this._lastPlaying = null;

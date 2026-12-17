@@ -27,9 +27,10 @@ function expiredCard(cards, id, visit) {
   return card;
 }
 
-async function prepare(route, locale, stops, unavailable) {
+async function prepare(route, locale, stops, unavailable, prepareStageId) {
+  const endpoint = prepareStageId ? '/ClientCatalog/RouteForSwitch' : '/ClientCatalog/Route';
   const [detail, catalog] = await Promise.all([
-    http.request(http.query('/ClientCatalog/Route', { routeId: route.id, locale, forVisit: true })),
+    http.request(http.query(endpoint, { routeId: route.id, locale, forVisit: true, prepareStageId })),
     http.post('/ClientCatalog/Catalog', { locale, destinationId: '', scene: 'rickshaw' })
   ]);
   const target = detail && detail.route;
@@ -121,7 +122,10 @@ function switchLanguage(page, locale) {
     if (previous) await previous.promise.catch(() => {});
     check();
     if (page._languageSwitch !== operation || page.data.locale === locale) return;
-    const { detail, ordered, cards, sibling, destinations } = await prepare(route, locale, page.data.stops, page.data.messages.routeUnavailable);
+    const initial = playbackTarget(page, page.data.stops, page.data.locale);
+    const prepareStageId = initial.stream.active && initial.playing && initial.stage ? initial.stage : undefined;
+    const { detail, ordered, cards, sibling, destinations } = await prepare(route, locale, page.data.stops,
+      page.data.messages.routeUnavailable, prepareStageId);
     check();
     if (page._languageSwitch !== operation) return;
     let target = playbackTarget(page, ordered, locale);

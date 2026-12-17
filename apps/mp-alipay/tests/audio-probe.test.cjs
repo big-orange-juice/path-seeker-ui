@@ -30,6 +30,44 @@ async function started(context, modeIndex = 0) {
 }
 function cleanup(context) { context.page.onUnload(); }
 
+test('HLS probe plays only its validated playlist and keeps one source when hidden', async () => {
+  const context = setup();
+  try {
+    const { page, fixture, manager } = context;
+    page.setData({ modeIndex: 3 });
+    const pending = page.start();
+    await tick();
+    fixture.requests.at(-1).ok({ enabled: true, hls: true });
+    await tick();
+    const create = fixture.requests.at(-1);
+    assert.equal(create.options.data.mode, 'hls');
+    const result = created();
+    result.mediaPath = result.mediaPath.replace('media.mp3', 'live.m3u8');
+    create.ok(result);
+    await pending;
+    assert.equal(page.data.error, '');
+    assert.ok(manager.src.endsWith(result.mediaPath));
+    page.onHide(); page.onShow(); page.copyReport();
+    assert.equal(context.assignments(), 1);
+    assert.equal(JSON.parse(fixture.clipboard).mode, 'hls');
+    assert.ok(!fixture.clipboard.includes(mediaToken) && !fixture.clipboard.includes(controlToken));
+  } finally { cleanup(context); }
+});
+
+test('an older server cannot silently substitute MP3 for the HLS probe', async () => {
+  const context = setup();
+  try {
+    const { page, fixture } = context;
+    page.setData({ modeIndex: 3 });
+    const pending = page.start();
+    await tick();
+    fixture.requests.at(-1).ok({ enabled: true });
+    await pending;
+    assert.match(page.data.error, /HLS/);
+    assert.equal(context.assignments(), 0);
+  } finally { cleanup(context); }
+});
+
 test('probe assigns one native media source and keeps it across hide/show without resuming native pause', async () => {
   const context = setup();
   try {

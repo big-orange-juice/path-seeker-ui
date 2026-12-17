@@ -30,6 +30,7 @@ const visitLanguage = require('../../core/visit-language');
 const routeLocationKeys = { 'off-route': 'locationRouteEstimate', jump: 'locationRouteEstimate', ambiguous: 'locationRouteAmbiguous' };
 const ARRIVAL_GAP_MS = 6000;
 const ARRIVAL_MAX_MISSED_FRAMES = 2;
+const FOLLOW_RETRY_COOLDOWN_MS = 3000;
 const serverQueueLabels = {
   zh: ['待确认进度', '未能播放'], en: ['Awaiting confirmation', 'Playback failed'],
   ru: ['Ожидает подтверждения', 'Ошибка воспроизведения'], es: ['Pendiente de confirmar', 'Error de reproducción'],
@@ -204,6 +205,15 @@ Page({
       : interruption.snapshot().active ? followCopy.inUse : followCopy.resume;
     if (!state) {
       const readiness = this.serverAudioReadiness();
+      if (value.lostSession && readiness.code === 'ready' && driverManaged && this._visible && !this._audioRetry
+        && !this.data.busy && !this.data.loading && !this._asking && !this.data.chatOpen && !interruption.blocked()) {
+        const key = this.serverAudioKey();
+        if (key.endsWith('|' + value.lostSession) && (this._sessionRepair?.key !== key || Date.now() >= this._sessionRepair.until)) {
+          this._sessionRepair = { key, until: Date.now() + 30000 };
+          this.ensureServerAudio().catch(() => {});
+          return;
+        }
+      }
       if (['room-ended', 'room-reconnecting'].includes(readiness.code)) { this.applyServerReadiness(readiness); return; }
       if (value.active && interruption.blocked()) { this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: '', paused: true, followStatus: interruptionNotice }); return; }
       this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: value.error || '',
@@ -306,8 +316,10 @@ Page({
     const room = translation.snapshot().room, readiness = this.serverAudioReadiness();
     if (tourAudio.supported() && room && !room.isHost && readiness.code !== 'ready') { this.applyServerReadiness(readiness); return; }
     const following = this.driverManaged();
+    const retryKey = following && this.serverAudioKey();
+    if (following && this._lastAudioRetry?.key === retryKey && Date.now() < this._lastAudioRetry.until) return;
     telemetry.record('manual_retry', { language: this.data.locale, reason: readiness.code });
-    const rebuildForRetry = following && interruption.isIOS();
+    const rebuildForRetry = following && (interruption.isIOS() || tourAudio.snapshot().retryWithMp3);
     if (rebuildForRetry) {
       try { audio.prepareBackgroundPlayer(); }
       catch (error) { my.showToast({ content: error.message, type: 'none' }); return; }
@@ -319,7 +331,11 @@ Page({
     if (!rebuildForRetry && playback.live && playback.owner === 'tour') audio.pause();
     this._audioRetry = this.ensureServerAudio('', true, true, rebuildForRetry).then(state => state && tourAudio.control('realign', {}, state.sessionId))
       .then(state => state && tourAudio.setPaused(false, state.sessionId))
-      .catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); }).finally(() => { this._audioRetry = null; });
+      .catch(error => { if (!error.cancelled) this.setData({ audioError: error.message }); })
+      .finally(() => {
+        this._lastAudioRetry = { key: retryKey, until: Date.now() + FOLLOW_RETRY_COOLDOWN_MS };
+        this._audioRetry = null;
+      });
   },
   copyAudioReport() {
     const report = tourAudio.diagnostics(), info = my.getSystemInfoSync();

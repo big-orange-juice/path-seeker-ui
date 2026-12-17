@@ -39,17 +39,99 @@ function setup(context, realRoom = false, following = false, realLocation = fals
     stageId: null, paused: false, held: false, queue: [], visit, itemTimeSeconds: 0, itemDurationSeconds: 2 };
   const service = fixture.load('services/tour-audio-session');
   context.after(() => { if (page._watch) page._watch(); service.stop(); if (page._serverSubscription) page._serverSubscription(); });
-  async function start() {
+  async function start(resource = 'media.mp3') {
     page.startNextSequence();
     assert.match(fixture.requests[0].options.url, /TourAudioSessions$/);
     assert.deepEqual(plain(fixture.requests[0].options.data), { roomId, routeId, visitId, guideId: '9223372036854775801',
       startStageId: null, language: 'zh', skipExtra: false, autoplay: true, following, roomMuted: false, paused: false, lockContent: false });
-    fixture.requests[0].ok({ sessionId: state.sessionId, mediaUrl: '/TourAudioSessions/session-1/media.mp3?ticket=secret', state });
+    fixture.requests[0].ok({ sessionId: state.sessionId, mediaUrl: '/TourAudioSessions/session-1/' + resource + '?ticket=secret', state });
     await tick();
   }
   function reply(request, changes = {}) { state = { ...state, ...changes, revision: state.revision + 1 }; request.ok(state); }
   return { fixture, manager, page, service, translation, room, start, reply, state: () => state, assignments: () => assignments };
 }
+
+test('HLS on a restarted stream never attributes an old clock to the new stream', async context => {
+  const { fixture, service, manager, start, reply, assignments } = setup(context, false, true);
+  await start('live.m3u8');
+  manager.currentTime = 12;
+  manager.emit('TimeUpdate');
+  const refresh = service.refresh();
+  reply(fixture.requests.at(-1), { streamId: 'new', mediaTimeSeconds: 2, timeline: [
+    { kind: 'route', stageId: stageIds[1], itemId: 'chapter1', start: 0, end: 2, itemStart: 0, duration: 20, contentKey: 'key' }
+  ] });
+  await tick();
+  assert.equal(fixture.requests.at(-1).options.data?.command, 'resume');
+  assert.equal(service.snapshot().audible, null);
+  reply(fixture.requests.at(-1));
+  await tick();
+  const reconnect = fixture.requests.at(-1);
+  assert.equal(reconnect.options.data.command, 'reconnect');
+  assert.equal(reconnect.options.data.streamId, 'new');
+  assert.equal(reconnect.options.data.mediaTimeSeconds, undefined);
+  reply(reconnect, { status: 'disconnected' });
+  await refresh;
+  assert.equal(assignments(), 2);
+  manager.currentTime = 1;
+  manager.emit('TimeUpdate');
+  const resumed = service.refresh();
+  reply(fixture.requests.at(-1), { streamId: 'resumed', status: 'streaming' });
+  await tick();
+  const ack = fixture.requests.at(-1);
+  assert.equal(ack.options.data.command, 'ack');
+  assert.equal(ack.options.data.streamId, 'resumed');
+  assert.equal(ack.options.data.mediaTimeSeconds, 1);
+  reply(ack);
+  await resumed;
+  assert.equal(service.diagnostics().player.protocol, 'hls');
+  assert.doesNotMatch(JSON.stringify(service.diagnostics()), /ticket|secret/);
+});
+
+test('HLS clock rollback within one stream preserves the last checkpoint and omits stale pause time', async context => {
+  const { fixture, service, manager, start, reply } = setup(context, false, true);
+  await start('live.m3u8');
+  manager.currentTime = 12;
+  manager.emit('TimeUpdate');
+  const refresh = service.refresh({ timelineOnly: true });
+  reply(fixture.requests.at(-1), { mediaTimeSeconds: 15, timeline: [
+    { kind: 'route', stageId: stageIds[0], itemId: 'chapter0', start: 0, end: 15, itemStart: 0, duration: 20, contentKey: 'key' }
+  ] });
+  await refresh;
+  const saved = () => [...fixture.storage.entries()].find(([key]) => key.includes('tour-audio-checkpoint'))[1].checkpoint.seconds;
+  assert.equal(saved(), 12);
+  manager.currentTime = 1;
+  manager.emit('TimeUpdate');
+  const pause = service.setPaused(true);
+  await tick();
+  const request = fixture.requests.at(-1);
+  reply(request, { paused: true });
+  await pause;
+  assert.equal(saved(), 12);
+  assert.equal(request.options.data.mediaTimeSeconds, undefined);
+});
+
+test('HLS restart with the native clock reset cannot overwrite a checkpoint while paused', async context => {
+  const { fixture, service, manager, start, reply, assignments } = setup(context, false, true);
+  await start('live.m3u8');
+  manager.currentTime = 35;
+  manager.emit('TimeUpdate');
+  const pause = service.setPaused(true);
+  await tick();
+  reply(fixture.requests.at(-1), { paused: true });
+  await pause;
+  manager.currentTime = 1;
+  const refresh = service.refresh();
+  reply(fixture.requests.at(-1), { streamId: 'restarted', mediaTimeSeconds: 2, timeline: [
+    { kind: 'route', stageId: stageIds[1], itemId: 'chapter1', start: 0, end: 2, itemStart: 0, duration: 20, contentKey: 'key' }
+  ] });
+  await tick();
+  assert.equal(fixture.requests.length, 3);
+  await refresh;
+  assert.equal(service.snapshot().pausedIntent, true);
+  assert.equal(service.snapshot().audible, null);
+  assert.equal([...fixture.storage.keys()].some(key => key.endsWith('tour-audio-checkpoint')), false);
+  assert.equal(assignments(), 1);
+});
 
 test('a throttled creation counts down and retries once despite repeated taps', async context => {
   const { fixture, page, service, state } = setup(context, true, true);
@@ -482,6 +564,27 @@ test('joining with iPhone playback still buffering keeps the original stream for
   assert.ok(fixture.requests.slice(1).every(request => request.options.method === 'GET'));
 });
 
+for (const system of ['iOS', 'Android']) test('HLS failed startup on ' + system + ' requests MP3 only on explicit retry', async context => {
+  const tour = system === 'iOS' ? iPhoneFollow(context) : setup(context, false, true);
+  await tour.start('live.m3u8');
+  tour.manager.emit('Error', { errorMessage: 'Unknown error (-11800)' });
+  assert.equal(tour.fixture.requests.length, 1);
+  await retryFollow(tour);
+  assert.equal(tour.fixture.requests[2].options.data.preferMp3, true);
+  assert.equal(tour.service.diagnostics().player.protocol, 'mp3');
+  assert.equal(tour.assignments(), 2);
+});
+
+test('HLS manual retry after real progress keeps the normal protocol selection', async context => {
+  const tour = iPhoneFollow(context);
+  await tour.start('live.m3u8');
+  tour.manager.currentTime = 4;
+  tour.manager.emit('TimeUpdate');
+  tour.manager.emit('Error', { errorMessage: 'network error' });
+  await retryFollow(tour);
+  assert.equal(tour.fixture.requests[2].options.data.preferMp3, undefined);
+});
+
 async function retryFollow(tour) {
   const start = tour.fixture.requests.length, previous = tour.service.snapshot().sessionId;
   tour.page.retryAudio(); await tick();
@@ -626,7 +729,79 @@ test('iPhone foreground hang-up without hide, show or interruption end permits o
   assert.equal(fixture.requests.length, 7);
 });
 
-test('iOS voice call still occupying audio after app switch permits one explicit attempt per tap', async context => {
+test('iOS follow ignores repeated taps after rebuild without scheduling a trailing retry', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const tour = iPhoneFollow(context);
+  await tour.start();
+  tour.manager.play = () => {};
+  await retryFollow(tour);
+  const requests = tour.fixture.requests.length;
+  context.mock.timers.tick(2000);
+  tour.page.retryAudio(); await tick();
+  assert.equal(tour.fixture.requests.length, requests);
+  context.mock.timers.tick(1000);
+  assert.equal(tour.assignments(), 2);
+  await retryFollow(tour);
+  assert.equal(tour.assignments(), 3);
+});
+
+for (const failure of ['no progress', 'native error']) test('iOS follow recovers after manual retry with ' + failure, async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const tour = iPhoneFollow(context), { manager, service, fixture, reply } = tour;
+  await tour.start();
+  manager.play = () => {};
+  await retryFollow(tour);
+  if (failure === 'native error') manager.emit('Error', { errorMessage: 'Unknown error (-11800)' });
+  context.mock.timers.tick(14000);
+  const buffering = service.refresh();
+  reply(fixture.requests.at(-1), { mediaTimeSeconds: 13 });
+  await buffering;
+  assert.equal(service.diagnostics().recoveryAttempts, 0);
+  if (failure === 'no progress') {
+    context.mock.timers.tick(20000);
+    const stillBuffering = service.refresh();
+    reply(fixture.requests.at(-1), { mediaTimeSeconds: 34 });
+    await stillBuffering;
+    assert.equal(service.diagnostics().recoveryAttempts, 0);
+  }
+  context.mock.timers.tick(1000);
+  const recovery = service.refresh();
+  reply(fixture.requests.at(-1), { mediaTimeSeconds: failure === 'no progress' ? 35 : 15 }); await tick();
+  for (const command of ['resume', 'reconnect']) {
+    const request = fixture.requests.at(-1);
+    assert.equal(request.options.data?.command, command);
+    reply(request); await tick();
+  }
+  await recovery;
+  assert.equal(service.diagnostics().recoveryAttempts, 1);
+  assert.equal(service.snapshot().stalled, false);
+  assert.equal(tour.assignments(), 3);
+});
+
+test('iOS manual retry timeout cannot override a new interruption or its required manual resume', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const tour = iPhoneFollow(context), { fixture, manager, service, reply } = tour;
+  const events = interruptionEvents(fixture);
+  await tour.start();
+  manager.play = () => {};
+  await retryFollow(tour);
+  manager.emit('Error', { errorMessage: 'Unknown error (-11800)' });
+  events.begin(); await tick();
+  assert.equal(fixture.requests.at(-1).options.data.command, 'pause');
+  reply(fixture.requests.at(-1), { paused: true }); await tick();
+  context.mock.timers.tick(16000);
+  for (const active of [true, false]) {
+    if (!active) events.end();
+    const poll = service.refresh();
+    reply(fixture.requests.at(-1), { status: 'disconnected' }); await poll;
+    assert.equal(service.diagnostics().recoveryAttempts, 0);
+    assert.equal(service.diagnostics().phase, 'interrupted');
+    assert.equal(tour.assignments(), 2);
+  }
+});
+
+test('iOS voice call still occupying audio after app switch permits one explicit attempt per cooldown', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const tour = iPhoneFollow(context), { fixture, service, manager } = tour;
   const events = interruptionEvents(fixture);
   await tour.start(); fixture.app.onHide(); events.begin(); await tick();
@@ -645,6 +820,7 @@ test('iOS voice call still occupying audio after app switch permits one explicit
   assert.equal(tour.assignments(), 2);
   events.end();
   manager.play = () => manager.emit('Play');
+  context.mock.timers.tick(3000);
   await retryFollow(tour);
   manager.currentTime = 2; manager.emit('TimeUpdate');
   assert.equal(tour.page.data.audioError, '');
@@ -956,6 +1132,24 @@ test('startup timings separate native play, readiness, positive progress and the
   assert.equal(result.player.startup.routeProgressMs, 11840);
   assert.equal(result.player.startup.routeStageId, stageIds[0]);
   assert.deepEqual(plain(result.server.startup), startup);
+});
+
+test('iOS follow keeps one source through a 30 second startup and accepts late playback progress', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const tour = iPhoneFollow(context), { fixture, manager, service, reply } = tour;
+  manager.play = () => {};
+  await tour.start();
+  context.mock.timers.tick(31000);
+  const poll = service.refresh();
+  reply(fixture.requests.at(-1), { mediaTimeSeconds: 31 });
+  await poll;
+  assert.equal(service.diagnostics().player.startup.timeoutMs, 35000);
+  assert.equal(service.diagnostics().recoveryAttempts, 0);
+  manager.emit('Play');
+  manager.currentTime = 1;
+  manager.emit('TimeUpdate');
+  assert.equal(service.diagnostics().phase, 'playing');
+  assert.equal(tour.assignments(), 1);
 });
 
 test('a streaming phone can buffer ten seconds but a stuck startup is rebuilt once with a new URL', async context => {
@@ -1713,6 +1907,40 @@ test('a preview awaiting creation cannot cancel a newer question hold', async co
   fixture.requests[1].ok({ ...state(), held: true }); await tick();
   assert.equal(fixture.requests.length, 2);
   assert.equal(service.snapshot().heldIntent, true);
+});
+
+test('following recreates a missing server session once and suppresses another immediate rebuild', async context => {
+  const { fixture, service, start, state } = setup(context, false, true);
+  await start();
+  async function missing() {
+    const pending = service.refresh();
+    fixture.requests.at(-1).options.success({ status: 404, data: { code: 10004, message: '讲解会话不存在，请重新开始' } });
+    await assert.rejects(pending);
+    await tick();
+  }
+  await missing();
+  const create = fixture.requests.at(-1);
+  assert.equal(create.options.method, 'POST');
+  assert.match(create.options.url, /TourAudioSessions$/);
+  create.ok({ sessionId: 'new', mediaUrl: '/TourAudioSessions/new/media.mp3?ticket=test', state: { ...state(), sessionId: 'new' } });
+  await tick();
+  assert.equal(service.snapshot().sessionId, 'new');
+  await missing();
+  assert.equal(service.active(), false);
+  assert.equal(fixture.requests.filter(request => request.options.method === 'POST').length, 2);
+});
+
+test('a missing follow session while explicitly paused cannot start another audio stream', async context => {
+  const { fixture, service, start, reply, assignments } = setup(context, false, true);
+  await start();
+  const pause = service.setPaused(true); await tick();
+  reply(fixture.requests.at(-1), { paused: true }); await pause;
+  const poll = service.refresh();
+  fixture.requests.at(-1).options.success({ status: 404, data: { code: 10004, message: '讲解会话不存在，请重新开始' } });
+  await assert.rejects(poll); await tick();
+  assert.equal(service.active(), false);
+  assert.equal(fixture.requests.length, 3);
+  assert.equal(assignments(), 1);
 });
 
 test('a missing server session is discarded and retry creates a fresh session', async context => {

@@ -53,7 +53,7 @@ async function setup(t, follow = false, waiting = false) {
   t.after(() => { p.onUnload(); tr.disconnect(); });
   const change = locale => me.locale({ detail: { value: me.data.locales.findIndex(l => l.value === locale) } });
   const prepare = async (locale, data = detail(locale)) => {
-    const request = req('/ClientCatalog/Route?');
+    const request = req('/ClientCatalog/Route');
     assert.match(request.options.url, /forVisit=true/);
     request.ok(data);
     req('/ClientCatalog/Catalog').ok({ routes: [card(locale)] });
@@ -104,6 +104,34 @@ test('mid-tour language change keeps the visit and plays the same stop in the ne
   assert.equal(fresh.data.stop.id, ids[1]);
   assert.equal(fresh.data.locale, 'en');
   fresh.onUnload();
+});
+
+test('failed switch preparation keeps the previous subscription and audible stream', async context => {
+  const { h: harnessState, p: page, change, req, service, audio } = await setup(context, true);
+  const switching = change('en');
+  const route = req('/ClientCatalog/RouteForSwitch?');
+  assert.ok(route.options.url.includes('prepareStageId=' + ids[1]));
+  req('/ClientCatalog/Catalog').ok({ routes: [card('en')] });
+  route.options.success({ status: 400, data: { code: 10001, message: '目标语言音频暂未准备好' } });
+  await switching;
+  await tick();
+  assert.equal(service.snapshot().sessionId, '1');
+  assert.equal(service.snapshot().context.language, 'zh');
+  assert.equal(page.data.locale, 'zh');
+  assert.equal(audio.snapshot().playing, true);
+  assert.equal(harnessState.requests.some(request => request.options.url.includes('/subscription')), false);
+});
+
+test('waiting for arrival never prepares the selected map stop as the audible stage', async context => {
+  const { change, req } = await setup(context, true, true);
+  const switching = change('en');
+  const route = req('/ClientCatalog/Route?');
+  assert.ok(!route.options.url.includes('prepareStageId'));
+  route.ok(detail('en'));
+  req('/ClientCatalog/Catalog').ok({ routes: [card('en')] });
+  await tick();
+  req('/subscription').ok();
+  await switching;
 });
 
 test('following switches only the current listener and starts the new stream at the audible stage', async t => {

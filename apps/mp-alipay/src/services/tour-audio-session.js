@@ -7,7 +7,7 @@ const interruption = require('./audio-interruption');
 const config = require('../config');
 const { diag } = require('./diag');
 const { createCommandQueue } = require('./audio-command-queue');
-const { audibleAt } = require('./tour-audio-timeline');
+const { audibleAt, validClock } = require('./tour-audio-timeline');
 const checkpoint = require('./tour-playback-checkpoint');
 let session = null, pending = null, creation = null, generation = 0, foreground = true, timer = null, request = null;
 let lastNativeControl = '', lastAckAt = 0, failure = '', playbackFailure = '';
@@ -15,6 +15,8 @@ let cooldown = null;
 let detachedLifecycle = [];
 let diagnosticUser = '', diagnosticAuthVersion = 0;
 const listeners = new Set();
+const STARTUP_TIMEOUT_MS = 15000;
+const IOS_STARTUP_TIMEOUT_MS = 35000;
 const validId = value => typeof value === 'string' && value.length > 0;
 const supported = () => !!(config.serverTourAudio && config.background && config.backgroundAudio && /^https:\/\//i.test(config.apiBase) && typeof my.getBackgroundAudioManager === 'function');
 const currentUser = () => auth.current() && auth.current().userId;
@@ -42,6 +44,10 @@ function api(owner, endpoint, options = {}) {
 function visitFinished(state) {
   return !!state && (state.playbackFinished || !!state.visit && [2, 3].includes(state.visit.status));
 }
+function needsMp3Retry(owner, playback) {
+  return !!(owner && owner.protocol === 'hls' && owner.options.following && !owner.progressed
+    && (owner.stalled || playback.failed) && !owner.pausedIntent && !owner.heldIntent && !interruption.blocked());
+}
 function snapshot() {
   const owner = session || pending, state = session && session.state || null, playback = audio.snapshot();
   // 原生播放器在 Ended / Error 时可能把 currentTime 清零。只能沿用同一条流已实际播放的时间。
@@ -50,7 +56,8 @@ function snapshot() {
   return { active: active(), creating: !!pending, sessionId: session && session.id || '', roomId: owner && owner.options.roomId || '', state, visitFinished: visitFinished(state),
   context: owner ? { visitId: owner.options.visitId, routeId: owner.options.routeId, guideId: owner.options.guideId,
     language: owner.options.language, startStageId: owner.options.startStageId } : null,
-  audible: audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
+  audible: session && !validClock(session, playback) ? null : audibleAt(state, playback, !!session && !session.reconnecting && state.streamId !== session.previousStreamId),
+  retryWithMp3: needsMp3Retry(session, playback),
   canReconnectAfterReturn: !!(owner && owner.canReconnectAfterReturn), retrySeconds: pending && pending.retrySeconds || 0,
   recovering: !!(session && session.recovering), lagSeconds: state && playback.live ? Math.max(0, state.mediaTimeSeconds - playback.time) : 0,
   pausedIntent: !!(owner && owner.pausedIntent), heldIntent: !!(owner && owner.heldIntent), stalled: !!(session && session.stalled), interruption: interruption.snapshot(), error: playbackFailure || owner && owner.controlFailure && owner.controlFailure.message || failure }; }
@@ -58,13 +65,14 @@ function diagnostics() {
   const value = snapshot(), state = value.state, playback = audio.snapshot();
   const playing = session && playback.live && playback.item && playback.item.id === session.id && playback.playing && !playback.failed && playback.time > 0;
   const phase = value.active && interruption.blocked() ? 'interrupted' : value.creating ? 'creating' : value.recovering ? 'recovering' : value.error ? 'failed' : value.pausedIntent ? 'paused' : value.heldIntent ? 'held' : value.active ? (playing ? 'playing' : 'connecting') : 'idle';
-  return { version: 'tour-audio-catchup-20261217', capturedAt: new Date().toISOString(),
+  return { version: 'tour-audio-catchup-20261217', build: config.telemetryBuild, capturedAt: new Date().toISOString(),
     active: value.active, creating: value.creating, foreground, sessionId: value.sessionId, roomId: value.roomId,
     phase, error: safeError(value.error), interruption: value.interruption,
     stalled: value.stalled, hasPlaybackError: !!playbackFailure,
     lagSeconds: value.lagSeconds, audible: value.audible, recovering: value.recovering,
     recoveryAttempts: session && session.recoveryAttempts || 0,
     player: { owner: playback.owner, live: playback.live, playing: playback.playing, requested: playback.requested,
+      protocol: session && session.protocol || '', timelineChanged: !!(session && session.timelineChanged),
       failed: playback.failed, nativePaused: playback.nativePaused, nativeControl: playback.nativeControl, time: playback.time, duration: playback.duration,
       connectionVersion: session && session.connectionVersion || 0, startup: session && session.startup ? { ...session.startup } : null },
     nativeError: playback.lastError ? { code: playback.lastError.code, at: playback.lastError.at, message: safeError(playback.lastError.message) } : null,
@@ -96,7 +104,7 @@ function recordDetached(event, owner, error = '') {
     status: typeof error.status === 'number' ? error.status : null, code: typeof error.code === 'number' ? error.code : null });
   if (detachedLifecycle.length > 12) detachedLifecycle.shift();
 }
-function publish() { const value = snapshot(); listeners.forEach(listener => listener(value)); }
+function publish(lostSession = null) { const value = snapshot(); if (lostSession) value.lostSession = lostSession; listeners.forEach(listener => listener(value)); }
 function subscribe(listener) { listeners.add(listener); listener(snapshot()); return () => listeners.delete(listener); }
 function owns(owner) { return session === owner && owner.generation === generation && owner.userId === currentUser() && owner.authVersion === auth.version(); }
 function current(owner) { return (session || pending) === owner && owner.generation === generation && owner.userId === currentUser() && owner.authVersion === auth.version(); }
@@ -105,10 +113,12 @@ function captureIntent() {
   return () => !!owner && current(owner) && owner.intent === intent;
 }
 function revoke(owner) { return api(owner, path(owner.id), { method: 'DELETE' }).catch(() => {}); }
-function invalidSession(owner, error) {
+function invalidSession(owner, error, polling = false) {
   if (!owns(owner) || !(error.status === 404 || error.code === 10004
     || error.status === 400 && error.message === '讲解会话已结束，请重新开始')) return false;
-  stop('讲解连接已失效，请点击重试重新连接');
+  const recover = polling && error.status === 404 && foreground && owner.options.following && !owner.pausedIntent
+    && !owner.heldIntent && !audio.snapshot().nativePaused && !interruption.blocked() && !owner.reconnecting;
+  stop('讲解连接已失效，请点击重试重新连接', { lostSession: recover ? owner.key : null, revokeSession: false });
   return true;
 }
 function schedule() {
@@ -120,6 +130,12 @@ function schedule() {
 function accept(owner, value) {
   if (!owns(owner) || !value || value.sessionId !== owner.id) return false;
   if (owner.state && Number(value.revision) < Number(owner.state.revision)) return false;
+  const prior = owner.state && owner.state.streamId;
+  if (owner.protocol === 'hls' && !owner.reconnecting && validId(prior) && prior !== owner.previousStreamId
+    && validId(value.streamId) && value.streamId !== prior && (owner.mediaTime > 0 || owner.startup?.progressMs != null) && !owner.timelineChanged) {
+    owner.timelineChanged = true;
+    recordLifecycle(owner, 'hls-stream-changed');
+  }
   owner.state = value;
   const waiting = value.schedulerStatus === 'waiting-next-arrival' || value.schedulerStatus === 'waiting-arrival';
   const reason = waiting && (value.resume && value.resume.reason || value.arrival && value.arrival.status || 'waiting');
@@ -156,6 +172,7 @@ function play(owner) {
   if (previous.live && previous.item && previous.item.id === owner.id) audio.stop('tour');
   playbackFailure = '';
   owner.previousStreamId = owner.playbackGeneration === undefined ? '' : owner.state.streamId;
+  owner.timelineChanged = false;
   owner.stalled = false; owner.progressAt = Date.now(); owner.mediaTime = 0;
   owner.connectionVersion = (owner.connectionVersion || 0) + 1;
   owner.startup = null;
@@ -165,13 +182,13 @@ function play(owner) {
       if (!owns(owner)) return;
       if (name === 'source') {
         owner.sourceAt = Date.now();
-        owner.startup = { sourceAt: new Date(owner.sourceAt).toISOString() };
+        owner.startup = { sourceAt: new Date(owner.sourceAt).toISOString(), timeoutMs: owner.startupTimeout };
         return;
       }
       const timing = owner.startup, key = name + 'Ms';
       if (!timing || timing[key] != null) return;
       timing[key] = Math.max(0, Date.now() - owner.sourceAt);
-      if (name === 'progress') timing.firstTimeSeconds = time;
+      if (name === 'progress') { timing.firstTimeSeconds = time; owner.progressed = true; }
     },
     change(value) {
       if (!owns(owner)) return;
@@ -187,7 +204,15 @@ function play(owner) {
       } else if (!value.nativeControl) lastNativeControl = '';
       publish();
     },
-    error(error) { if (owns(owner) && (!owner.reconnecting || audio.snapshot().generation !== owner.reconnectingGeneration)) { playbackFailure = error.message; telemetry.record('player_error', {}, error); diag('tour-audio-error', diagnostics()); publish(); } },
+    error(error) {
+      if (!owns(owner) || owner.reconnecting && audio.snapshot().generation === owner.reconnectingGeneration) return;
+      playbackFailure = error.message;
+      const nativeCode = /\((-?\d+)\)/.exec(error.message);
+      if (nativeCode) error.code = Number(nativeCode[1]);
+      telemetry.record('player_error', {}, error);
+      diag('tour-audio-error', diagnostics());
+      publish();
+    },
     interrupted() { if (owns(owner) && !owner.heldIntent) control('hold').catch(() => {}); }
   }, { paused: owner.pausedIntent || owner.heldIntent, restoreMediaVolume: owner.options.following && interruption.isIOS() });
   owner.playbackGeneration = audio.snapshot().generation;
@@ -195,22 +220,21 @@ function play(owner) {
 }
 function checkProgress(owner) {
   const playback = audio.snapshot(), now = Date.now();
-  if (!foreground || owner.reconnecting || owner.pausedIntent || owner.heldIntent || interruption.blocked()
+  if (!foreground || owner.reconnecting || owner.timelineChanged || owner.pausedIntent || owner.heldIntent || interruption.blocked()
     || playback.nativePaused || playback.failed || owner.state.paused || owner.state.held
     || !backgroundListening.allowed() || !owner.connectionVersion) { owner.progressAt = now; return; }
   const current = playback.live && playback.item && playback.item.id === owner.id;
   if (!current && playback.owner) { owner.progressAt = now; return; }
-  // 真机首次启动可能先缓冲约 10 秒。只有尚未建流、播放器丢失或已开始后停止推进才缩短等待。
-  const timeout = !current || !playback.requested || owner.state.status === 'ready' ? 6000 : owner.mediaTime > 0 ? 10000 : 15000;
+  const timeout = !current || !playback.requested || owner.state.status === 'ready' ? 6000 : owner.mediaTime > 0 ? 10000 : owner.startupTimeout;
   if (current && Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
     if (owner.focusRetryGeneration != null && playback.generation > owner.focusRetryGeneration) owner.focusRetryGeneration = null;
-    owner.mediaTime = playback.time; owner.progressAt = now;
+    owner.mediaTime = playback.time; owner.progressAt = now; owner.progressed = true;
     if (owner.stalled) { owner.stalled = false; playbackFailure = ''; }
     if (owner.mediaTime >= 20) { owner.recoveryAttempts = 0; owner.nextRecoveryAt = 0; }
   } else if (now - owner.progressAt >= timeout && !owner.stalled) {
     owner.stalled = true;
     playbackFailure = '音频连接未开始播放或已卡住，请点击重试；仍无声时请复制诊断记录';
-    telemetry.record('audio_stalled');
+    telemetry.record('audio_stalled', { reason: owner.mediaTime > 0 ? 'progress_timeout' : 'startup_timeout' });
     diag('tour-audio-stalled', diagnostics());
   }
 }
@@ -254,6 +278,10 @@ async function start(options, { rebuildForRetry = false } = {}) {
   const key = [options.roomId, options.visitId, options.routeId, options.guideId || '', options.language].join('|');
   if (!rebuildForRetry && session && session.key === key && owns(session)) return session.state;
   if (pending && pending.key === key) return pending.promise;
+  if (rebuildForRetry && session && session.key === key && owns(session)
+    && (session.options.preferMp3 || needsMp3Retry(session, audio.snapshot()))) {
+    options = Object.assign({}, options, { preferMp3: true });
+  }
   const release = stop('', { waitForPlayer: rebuildForRetry });
   if (!options.startStageId) {
     const saved = checkpoint.read(currentUser(), options);
@@ -264,6 +292,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
   diagnosticUser = account.userId; diagnosticAuthVersion = auth.version();
   const owner = { generation, userId: account.userId, authVersion: auth.version(), token: account.accessToken, options: Object.assign({}, options), key,
     intent: 0, pausedIntent: !!options.paused, heldIntent: false, controls: createCommandQueue(cancelled),
+    startupTimeout: options.following && interruption.isIOS() ? IOS_STARTUP_TIMEOUT_MS : STARTUP_TIMEOUT_MS,
     focusRetryGeneration: rebuildForRetry ? audio.snapshot().generation : null, canReconnectAfterReturn: rebuildForRetry };
   const previousCreation = creation;
   pending = owner; failure = '';
@@ -281,6 +310,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
       owner.id = result.sessionId;
       if (pending !== owner || owner.generation !== generation || owner.userId !== currentUser() || owner.authVersion !== auth.version()) throw cancelled();
       owner.url = mediaUrl(result.mediaUrl); owner.state = result.state;
+      owner.protocol = /\.m3u8(?:\?|$)/i.test(owner.url) ? 'hls' : 'mp3';
       if (!owner.state || owner.state.sessionId !== owner.id) throw Error('持续讲解状态返回无效');
       recordDetached('create-success', owner);
       pending = null; session = owner;
@@ -327,7 +357,10 @@ function control(command, values = {}, expectedSessionId = '') {
   const playback = audio.snapshot();
   if (['pause', 'hold', 'video-hold', 'reconnect'].includes(command)) {
     checkpoint.save(owner, playback, true);
-    if (owner.state && !owner.reconnecting && owner.state.streamId !== owner.previousStreamId
+    if (command === 'reconnect' && owner.state && validId(owner.state.streamId)) {
+      values = Object.assign({}, values, { streamId: owner.state.streamId });
+    }
+    if (owner.state && !owner.reconnecting && validClock(owner, playback) && owner.state.streamId !== owner.previousStreamId
       && playback.live && playback.item && playback.item.id === owner.id && Number.isFinite(playback.time) && playback.time >= 0) {
       values = Object.assign({}, values, { streamId: owner.state.streamId, mediaTimeSeconds: playback.time });
     }
@@ -341,7 +374,7 @@ function control(command, values = {}, expectedSessionId = '') {
     if (interruption.blocked() && ['resume', 'release', 'video-resume', 'select', 'preview', 'replay', 'realign', 'reconnect', 'play-waiting'].includes(command)) throw cancelled();
     if (command === 'play-waiting' && (owner.intent !== intent || owner.pausedIntent || owner.heldIntent
       || !foreground || !owner.options.following || owner.state.streamId !== input.streamId || owner.state.replayableStageId !== input.stageId)) throw cancelled();
-    if (command === 'ack' && (owner.reconnecting || audio.snapshot().generation !== playbackGeneration || owner.state.streamId !== input.streamId)) throw cancelled();
+    if (command === 'ack' && (owner.reconnecting || owner.timelineChanged || audio.snapshot().generation !== playbackGeneration || owner.state.streamId !== input.streamId)) throw cancelled();
     let state;
     try { state = await api(owner, path(owner.id) + '/control', { method: 'POST', data: input }); }
     catch (error) {
@@ -373,15 +406,17 @@ async function refresh({ timelineOnly = false } = {}) {
     if (!accept(owner, state)) return owns(owner) ? owner.state : null;
     if (timelineOnly) return state;
     const playback = audio.snapshot(), now = Date.now();
+    if (owner.focusRetryGeneration != null && owner.sourceAt != null && now - owner.sourceAt >= STARTUP_TIMEOUT_MS)
+      owner.focusRetryGeneration = null;
     if (foreground && !interruption.blocked() && owner.focusRetryGeneration == null && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
-      && (playback.failed || owner.stalled || state.status === 'disconnected') && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
+      && (playback.failed || owner.stalled || owner.timelineChanged || state.status === 'disconnected') && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
       recordLifecycle(owner, 'foreground-recovery');
       owner.recoveryAttempts = (owner.recoveryAttempts || 0) + 1; owner.nextRecoveryAt = now + 10000 * owner.recoveryAttempts;
       owner.recovering = true; publish();
       try { await setPaused(false, owner.id); } finally { owner.recovering = false; if (owns(owner)) publish(); }
       return owner.state;
     }
-    if (owns(owner) && foreground && !interruption.blocked() && !owner.reconnecting && state.status === 'streaming' && state.streamId !== owner.previousStreamId
+    if (owns(owner) && foreground && !interruption.blocked() && !owner.reconnecting && validClock(owner, playback) && state.status === 'streaming' && state.streamId !== owner.previousStreamId
       && playback.generation === playbackGeneration && playback.generation === owner.playbackGeneration
       && playback.live && playback.item && playback.item.id === owner.id && !playback.failed && now - lastAckAt >= 2000 && Number.isFinite(playback.time) && playback.time > 0) {
       lastAckAt = now;
@@ -390,7 +425,7 @@ async function refresh({ timelineOnly = false } = {}) {
     return state;
   } catch (error) {
     if (owns(owner)) telemetry.record('poll_failed', {}, error);
-    if (!invalidSession(owner, error) && owns(owner) && !error.cancelled) { failure = error.message; publish(); }
+    if (!invalidSession(owner, error, true) && owns(owner) && !error.cancelled) { failure = error.message; publish(); }
     throw error;
   }
   finally { if (request === pendingRequest) request = null; schedule(); }
@@ -399,7 +434,7 @@ function setForeground(value) {
   if (!value && session) {
     checkpoint.save(session, audio.snapshot(), true);
     const playback = audio.snapshot();
-    if (!session.reconnecting && session.state.streamId !== session.previousStreamId && playback.live && playback.item && playback.item.id === session.id && playback.time > 0)
+    if (!session.reconnecting && validClock(session, playback) && session.state.streamId !== session.previousStreamId && playback.live && playback.item && playback.item.id === session.id && Number.isFinite(playback.time) && playback.time > 0)
       control('ack', { streamId: session.state.streamId, mediaTimeSeconds: playback.time }).catch(() => {});
   }
   const next = !!value;
@@ -426,7 +461,7 @@ async function setPaused(value, expectedSessionId = '') {
   const state = await controlled;
   if (!value && owns(owner) && owner.intent === intent && !owner.pausedIntent && !owner.heldIntent) {
     const playback = audio.snapshot();
-    if (!wasPaused && !owner.needsReconnect && !owner.stalled && playback.live && playback.item && playback.item.id === owner.id && !playback.failed && state.status !== 'disconnected') audio.resume('tour');
+    if (!wasPaused && !owner.needsReconnect && !owner.timelineChanged && !owner.stalled && playback.live && playback.item && playback.item.id === owner.id && !playback.failed && state.status !== 'disconnected') audio.resume('tour');
     else await reconnect(owner);
   }
   return state;
@@ -440,7 +475,7 @@ async function release(expectedSessionId = '') {
   const state = await controlled;
   if (!owns(owner) || owner.intent !== intent || owner.pausedIntent || owner.heldIntent) return;
   const playback = audio.snapshot();
-  if (playback.playing && !owner.stalled && playback.live && playback.item && playback.item.id === owner.id && !playback.failed && state.status !== 'disconnected') { if (!playback.nativePaused) audio.resume('tour'); }
+  if (playback.playing && !owner.timelineChanged && !owner.stalled && playback.live && playback.item && playback.item.id === owner.id && !playback.failed && state.status !== 'disconnected') { if (!playback.nativePaused) audio.resume('tour'); }
   else await reconnect(owner);
 }
 async function resumeVideo(expectedSessionId) {
@@ -465,7 +500,7 @@ function reconnect(owner) {
   })();
   return owner.reconnecting;
 }
-function stop(error = '', { waitForPlayer = false, waitForServer = true } = {}) {
+function stop(error = '', { waitForPlayer = false, waitForServer = true, lostSession = null, revokeSession = true } = {}) {
   const owner = session;
   if (owner) checkpoint.save(owner, audio.snapshot(), true);
   if (session || pending) recordDetached(pending ? 'create-cancelled' : 'stopped', session || pending, error);
@@ -479,8 +514,8 @@ function stop(error = '', { waitForPlayer = false, waitForServer = true } = {}) 
   let released;
   if (playback.live && owner && playback.item && playback.item.id === owner.id) released = audio.stop('tour', waitForPlayer);
   if (owner && playback.owner === 'tour-extra') audio.stop('tour-extra');
-  publish();
-  const revoked = owner ? revoke(owner) : Promise.resolve();
+  publish(lostSession);
+  const revoked = owner && revokeSession ? revoke(owner) : Promise.resolve();
   if (!waitForServer) return released;
   return waitForPlayer ? Promise.all([released, revoked]).then(([event]) => event) : revoked;
 }

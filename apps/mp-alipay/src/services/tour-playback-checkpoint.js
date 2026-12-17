@@ -1,6 +1,6 @@
 const storage = require('./storage');
 const config = require('../config');
-const { audibleAt } = require('./tour-audio-timeline');
+const { audibleAt, validClock } = require('./tour-audio-timeline');
 const { diag } = require('./diag');
 const scope = (userId, options) => JSON.stringify([userId, config.apiBase, options.roomId, options.visitId,
   options.routeId, options.guideId || '', options.language, !!options.skipExtra]);
@@ -16,6 +16,7 @@ function read(userId, options) {
 }
 function save(owner, playback, force = false) {
   if (!owner || !owner.state || owner.state.preview || owner.reconnecting || owner.state.streamId === owner.previousStreamId) return;
+  if (!owner.state.playbackFinished && (!validClock(owner, playback) || owner.protocol === 'hls' && playback.failed)) return;
   const spans = owner.state.timeline || [];
   const last = owner.state.playbackFinished && spans.filter(span => span.kind === 'route').slice(-1)[0];
   const audible = last ? Object.assign({}, last, { itemTimeSeconds: last.duration }) : audibleAt(owner.state, playback);
