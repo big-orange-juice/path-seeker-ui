@@ -143,7 +143,8 @@ test('following switches only the current listener and starts the new stream at 
   assert.equal(p.data.messages.me, 'Me');
   assert.equal(p.data.followCopy.background, 'Background playback');
   assert.equal(p.data.followStatus, 'Playing commentary');
-  assert.equal(p.data.audioLagText, 'Playback delay ≈ 12 s');
+  assert.equal(p.data.audioLagText, undefined);
+  assert.equal(service.diagnostics().lagSeconds, 12);
   assert.equal(p.data.playing, true);
   assert.equal(h.requests.some(r => /leave|join|RouteVisit/.test(r.options.url)), false);
 });

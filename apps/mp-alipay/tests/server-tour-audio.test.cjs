@@ -976,7 +976,8 @@ test('a streaming phone can buffer ten seconds but a stuck startup is rebuilt on
   assert.equal(assignments(), 1);
   assert.equal(titleWrites, 1);
   assert.equal(page.data.followStatus, '正在加载讲解');
-  assert.equal(page.data.audioLagText, '播放延迟约 11 秒');
+  assert.equal(page.data.audioLagText, undefined);
+  assert.equal(service.diagnostics().lagSeconds, 10.7);
   context.mock.timers.tick(5000);
   const stalled = service.refresh();
   reply(fixture.requests[2], { mediaTimeSeconds: 15.8 }); await tick();
@@ -2037,7 +2038,8 @@ test('audible node uses the native media clock instead of the server production 
   assert.equal(page.data.stop.id, stageIds[0]);
   assert.equal(page.data.itemTitle, '第一站');
   assert.equal(page.data.timeLabel, '0:42');
-  assert.equal(page.data.audioLag, 23);
+  assert.equal(page.data.audioLag, undefined);
+  assert.equal(Math.round(service.diagnostics().lagSeconds), 23);
   manager.currentTime = 164; manager.emit('TimeUpdate');
   assert.equal(page.data.stop.id, stageIds[1]);
   assert.equal(page.data.itemTitle, '第二站');

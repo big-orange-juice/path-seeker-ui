@@ -12,7 +12,7 @@
     <button class="dock-queue {{queueOpen ? 'is-active' : ''}}" onTap="toggleQueue" disabled="{{!!videoItem}}" aria-label="{{messages.queueTitle}}"><view class="dock-list-icon"><view/><view/><view/></view><text>{{queuedCount}}</text></button>
   </view>
   <view a:if="{{driverManaged}}" class="follow-listening" catchTap="ignorePlaybackTap">
-    <view class="follow-status-copy"><text>{{followStatus || followCopy.offline}}</text><text a:if="{{replayableStageId}}" class="follow-help">{{replayableName}} · {{followCopy.hint}}</text><text a:elif="{{!audioCreating && !audioError && !audioRecovering}}" class="follow-help">{{followCopy.manual}}</text><text a:if="{{audioLag > 5}}" class="follow-help">{{audioLagText}}</text></view>
+    <view class="follow-status-copy"><text>{{followStatus || followCopy.offline}}</text><text a:if="{{replayableStageId}}" class="follow-help">{{replayableName}} · {{followCopy.hint}}</text><text a:elif="{{!audioCreating && !audioError && !audioRecovering}}" class="follow-help">{{followCopy.manual}}</text></view>
     <button a:if="{{replayableStageId && !audioError && !paused}}" class="follow-reconnect" data-stage-id="{{replayableStageId}}" onTap="playWaiting" disabled="{{startingReplay}}" loading="{{startingReplay}}"><text>{{followCopy.replay}}</text></button>
     <button a:elif="{{audioError || paused || canReconnectAfterReturn}}" class="follow-reconnect" onTap="retryAudio" disabled="{{audioRecovering || audioCreating}}"><text>{{followCopy.reconnect}}</text></button>
   </view>

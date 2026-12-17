@@ -23,7 +23,7 @@ test('My and the tour player use the selected language for all eight choices', (
   const template = name => fs.readFileSync(path.resolve(__dirname, '../dist/pages/' + name + '/index.axml'), 'utf8');
   const player = template('tour'), settings = template('me');
   assert.match(player, /onTap="me">{{messages\.me}}/);
-  assert.match(player, /a:if="{{audioLag > 5}}"[^>]*>{{audioLagText}}/);
+  assert.doesNotMatch(player, /audioLag|lagSeconds|followCopy\.buffer/);
   assert.doesNotMatch(player, /我的|后台播放|播放缓冲约|讲解尚未连接|重新连接|复制诊断记录/);
   assert.match(settings, /{{messages\.language}}/);
   const follow = h.load('core/follow-audio'), profile = h.load('core/me-messages');
@@ -40,7 +40,7 @@ test('My and the tour player use the selected language for all eight choices', (
       assert.notEqual(tour.data.followCopy.route, follow.copy('zh').route);
       assert.notEqual(me.data.messages.language, profile('zh').language);
     }
-    assert.match(tour.data.followCopy.buffer, /\{seconds\}/);
+    assert.equal(tour.data.followCopy.buffer, undefined);
   }
 });
 

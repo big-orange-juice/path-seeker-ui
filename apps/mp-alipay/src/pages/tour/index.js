@@ -206,7 +206,7 @@ Page({
       const readiness = this.serverAudioReadiness();
       if (['room-ended', 'room-reconnecting'].includes(readiness.code)) { this.applyServerReadiness(readiness); return; }
       if (value.active && interruption.blocked()) { this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: '', paused: true, followStatus: interruptionNotice }); return; }
-      this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: value.error || '', audioLag: 0, audioLagText: '',
+      this.setData({ audioCreating: value.creating, audioRecovering: false, audioError: value.error || '',
         followStatus: value.retrySeconds ? value.retrySeconds + followCopy.retry : value.creating ? followCopy.connect : value.error ? followCopy.failed : readiness.message || followCopy.offline });
       return;
     }
@@ -234,13 +234,11 @@ Page({
       : !healthy ? (owns && state.status === 'streaming' && state.mediaTimeSeconds > 0 ? followCopy.loading : followCopy.connect)
         : ['idle', 'room', 'route'].includes(audible.kind) ? followCopy[audible.kind]
         : followAudio.waitingStatus(state, followCopy, this.data.stops[this.data.stops.length - 1]);
-    const audioLag = Math.round(value.lagSeconds || 0);
     this._userPaused = value.pausedIntent || !!(owns && playback.nativePaused);
     this.setData({ visit: nextVisit, sequence, queuedCount: sequence.filter(item => item.status === 'queued').length,
       playing: !!(healthy && ['route', 'room', 'idle'].includes(audible.kind)), followStatus,
       replayableStageId: replayable ? replayable.id : '', replayableName: replayable ? replayable.name : '',
-      audioCreating: false, audioRecovering: value.recovering, audioLag,
-      audioLagText: audioLag > 5 ? formatRoomMessage(followCopy.buffer, { seconds: audioLag }) : '',
+      audioCreating: false, audioRecovering: value.recovering,
       paused: interruption.blocked() || value.pausedIntent || value.heldIntent || !!(owns && playback.nativePaused), playingStopId: audibleStage,
       timeLabel: ui.clock(time), durationLabel: ui.clock(duration), hasDuration: duration > 0,
       progress: duration > 0 ? Math.max(0, Math.min(100, time / duration * 100)) : 0,
@@ -496,7 +494,7 @@ Page({
     const followCopy = followAudio.copy(locale);
     const locationNote = this.data.locationEnabled && this._fix ? this._fix.accuracy > 65 ? messages.locationUnknown : formatRoomMessage(messages.locationAccuracy, { accuracy: Math.round(this._fix.accuracy) }) : messages.locationHint;
     this.setData({ locale, messages, followCopy, localeIndex: Math.max(0, locales.findIndex(item => item.value === locale)), locationNote,
-      ...(locale !== this.data.locale ? { followStatus: '', audioLag: 0, audioLagText: '' } : {}) });
+      ...(locale !== this.data.locale ? { followStatus: '' } : {}) });
     if (this._visible !== false && my.setNavigationBar) my.setNavigationBar({ title: messages.tourTitle });
   },
   chooseRoute(event) { if (!this.data.busy && !this.data.loading) this.selectRoute(ui.dataset(event).id); },
