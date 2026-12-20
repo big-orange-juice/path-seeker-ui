@@ -17,6 +17,7 @@ function audibleAt(state, playback, validStream = true) {
 }
 function validClock(owner, playback) {
   return !owner.timelineChanged && (owner.protocol !== 'hls'
-    || Number.isFinite(playback.time) && playback.time > 0 && playback.time >= (owner.mediaTime || 0));
+    || owner.startup?.progressMs != null && Number.isFinite(playback.time)
+      && playback.time > 0 && playback.time >= (owner.mediaTime || 0));
 }
 module.exports = { audibleAt, validClock };

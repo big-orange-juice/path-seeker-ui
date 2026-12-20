@@ -114,8 +114,7 @@ function create(token, { restoreMediaVolume }) {
     if (!paused && active.paused !== true && (failed ? finite && time > failureTime + .1 : advancing && active.paused === false)) { failed = false; playing = true; }
     if (finite && (progressTime === null || playing || paused || active.paused === true || time < progressTime)) progressTime = time;
     if (!reportedProgress && livePlayback && hooks.liveEvent && !paused && active.paused !== true && !failed && finite && time > 0) {
-      reportedProgress = true;
-      hooks.liveEvent('progress', time);
+      reportedProgress = hooks.liveEvent('progress', time) !== false;
     }
     notify();
   };

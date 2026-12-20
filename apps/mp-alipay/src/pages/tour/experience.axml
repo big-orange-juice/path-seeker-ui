@@ -37,6 +37,7 @@
                 <block a:if="{{mapToolsOpen}}">
                   <view class="tool-divider" />
                   <button a:if="{{hasTranslationRoom}}" size="mini" class="tool-button tool-diagnostics" onTap="copyAudioReport" aria-label="{{followCopy.copyReport}}">{{followCopy.diagnostics}}</button>
+                  <button a:if="{{driverManaged && canReconnectAfterReturn && !audioError && !paused}}" size="mini" class="tool-button" onTap="retryAudio" disabled="{{audioRecovering || audioCreating}}" aria-label="{{followCopy.reconnect}}">↻</button>
                   <button size="mini" class="tool-button {{showRoute ? 'active' : ''}}" onTap="toggleRoute" aria-label="{{showRoute ? messages.hideRoute : messages.showRoute}}"><image class="map-tool-icon" src="../../assets/map-tools/route.png" mode="aspectFit" /></button>
                   <button size="mini" class="tool-button" onTap="overview" aria-label="{{messages.overview}}"><image class="map-tool-icon" src="../../assets/map-tools/scan.png" mode="aspectFit" /></button>
                   <button size="mini" class="tool-button {{following ? 'active' : ''}}" onTap="toggleFollow" disabled="{{!locationEnabled}}" aria-label="{{following ? messages.unfollow : messages.follow}}"><image class="map-tool-icon" src="../../assets/map-tools/navigation.png" mode="aspectFit" /></button>

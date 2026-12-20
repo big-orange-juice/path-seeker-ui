@@ -51,6 +51,118 @@ function setup(context, realRoom = false, following = false, realLocation = fals
   return { fixture, manager, page, service, translation, room, start, reply, state: () => state, assignments: () => assignments };
 }
 
+for (const platform of ['iOS', 'Android']) {
+  test('HLS on ' + platform + ' ignores the previous native clock until the new stream delivers audio', async context => {
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const tour = platform === 'iOS' ? iPhoneFollow(context) : setup(context, false, true);
+    const { fixture, manager, service, reply } = tour;
+    const startup = { streamId: 'stream-1', firstFlushMs: null };
+    Object.assign(tour.state(), { transport: { startup }, mediaTimeSeconds: 0, timeline: [] });
+    manager.play = () => {
+      manager.currentTime = 35;
+      manager.emit('Play');
+      manager.emit('TimeUpdate');
+    };
+    await tour.start('live.m3u8');
+    context.mock.timers.tick(11000);
+    const buffering = service.refresh();
+    reply(fixture.requests.at(-1), { mediaTimeSeconds: 11 });
+    await tick();
+    assert.equal(fixture.requests.length, 2);
+    await buffering;
+    assert.equal(service.diagnostics().player.startup.progressMs, undefined);
+    assert.equal(service.diagnostics().recoveryAttempts, 0);
+    assert.equal(service.snapshot().stalled, false);
+
+    const delivery = service.refresh({ timelineOnly: true });
+    reply(fixture.requests.at(-1), { transport: { startup: { ...startup, firstFlushMs: '11200' } }, mediaTimeSeconds: 12 });
+    await delivery;
+    manager.currentTime = 4;
+    manager.emit('TimeUpdate');
+    const progress = service.refresh();
+    reply(fixture.requests.at(-1));
+    await tick();
+    const ack = fixture.requests.at(-1);
+    assert.equal(ack.options.data?.command, 'ack');
+    assert.equal(ack.options.data.mediaTimeSeconds, 4);
+    reply(ack);
+    await progress;
+    assert.equal(service.diagnostics().player.startup.firstTimeSeconds, 4);
+    assert.equal(tour.assignments(), 1);
+  });
+
+  test('HLS on ' + platform + ' waits for a buffering player with fresh segments but bounds the wait', async context => {
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const tour = platform === 'iOS' ? iPhoneFollow(context) : setup(context, false, true);
+    const { fixture, manager, service, reply } = tour;
+    const startup = { streamId: 'stream-1', firstFlushMs: '8000' };
+    const delivery = seconds => ({
+      mediaTimeSeconds: seconds, sentBytes: String(seconds * 8000),
+      transport: { startup, lastWriteAt: new Date().toISOString() }
+    });
+    Object.assign(tour.state(), delivery(12));
+    await tour.start('live.m3u8');
+    manager.currentTime = 4;
+    manager.emit('TimeUpdate');
+    context.mock.timers.tick(12000);
+    const buffering = service.refresh();
+    reply(fixture.requests.at(-1), delivery(24));
+    await tick();
+    const last = fixture.requests.at(-1);
+    if (last.options.data?.command === 'ack') reply(last);
+    else assert.equal(last.options.method, 'GET');
+    await buffering;
+    assert.equal(service.diagnostics().recoveryAttempts, 0);
+    manager.currentTime = 5;
+    manager.emit('TimeUpdate');
+    assert.equal(service.snapshot().stalled, false);
+    assert.equal(tour.assignments(), 1);
+
+    context.mock.timers.tick(19000);
+    const stalled = service.refresh();
+    reply(fixture.requests.at(-1), delivery(43));
+    await tick();
+    assert.equal(fixture.requests.at(-1).options.data?.command, 'resume');
+    reply(fixture.requests.at(-1));
+    await tick();
+    assert.equal(fixture.requests.at(-1).options.data?.command, 'reconnect');
+    reply(fixture.requests.at(-1), { status: 'disconnected' });
+    await stalled;
+    assert.equal(tour.assignments(), 2);
+  });
+}
+
+test('HLS ignores a disconnected status from the previous source while the new source starts', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { fixture, service, manager, start, reply, assignments } = iPhoneFollow(context);
+  await start('live.m3u8');
+  const recovery = service.refresh();
+  reply(fixture.requests.at(-1), { status: 'disconnected' });
+  for (const command of ['resume', 'reconnect']) {
+    await tick();
+    const request = fixture.requests.at(-1);
+    assert.equal(request.options.data?.command, command);
+    reply(request);
+  }
+  await recovery;
+  assert.equal(assignments(), 2);
+  context.mock.timers.tick(11000);
+  const waiting = service.refresh();
+  reply(fixture.requests.at(-1));
+  await tick();
+  assert.equal(fixture.requests.at(-1).options.method, 'GET');
+  await waiting;
+  assert.equal(service.diagnostics().recoveryAttempts, 1);
+  const nextStream = service.refresh();
+  reply(fixture.requests.at(-1), { status: 'streaming', streamId: 'stream-2', mediaTimeSeconds: 7,
+    transport: { startup: { streamId: 'stream-2', firstFlushMs: '350' } } });
+  await nextStream;
+  manager.currentTime = 4;
+  manager.emit('TimeUpdate');
+  assert.equal(service.diagnostics().phase, 'playing');
+  assert.equal(assignments(), 2);
+});
+
 test('HLS on a restarted stream never attributes an old clock to the new stream', async context => {
   const { fixture, service, manager, start, reply, assignments } = setup(context, false, true);
   await start('live.m3u8');

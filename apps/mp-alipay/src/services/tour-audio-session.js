@@ -17,6 +17,9 @@ let diagnosticUser = '', diagnosticAuthVersion = 0;
 const listeners = new Set();
 const STARTUP_TIMEOUT_MS = 15000;
 const IOS_STARTUP_TIMEOUT_MS = 35000;
+const PROGRESS_TIMEOUT_MS = 10000;
+const HLS_PROGRESS_TIMEOUT_MS = 15000;
+const HLS_REBUFFER_TIMEOUT_MS = 18000;
 const validId = value => typeof value === 'string' && value.length > 0;
 const supported = () => !!(config.serverTourAudio && config.background && config.backgroundAudio && /^https:\/\//i.test(config.apiBase) && typeof my.getBackgroundAudioManager === 'function');
 const currentUser = () => auth.current() && auth.current().userId;
@@ -63,7 +66,7 @@ function snapshot() {
   pausedIntent: !!(owner && owner.pausedIntent), heldIntent: !!(owner && owner.heldIntent), stalled: !!(session && session.stalled), interruption: interruption.snapshot(), error: playbackFailure || owner && owner.controlFailure && owner.controlFailure.message || failure }; }
 function diagnostics() {
   const value = snapshot(), state = value.state, playback = audio.snapshot();
-  const playing = session && playback.live && playback.item && playback.item.id === session.id && playback.playing && !playback.failed && playback.time > 0;
+  const playing = session && validClock(session, playback) && playback.live && playback.item && playback.item.id === session.id && playback.playing && !playback.failed && playback.time > 0;
   const phase = value.active && interruption.blocked() ? 'interrupted' : value.creating ? 'creating' : value.recovering ? 'recovering' : value.error ? 'failed' : value.pausedIntent ? 'paused' : value.heldIntent ? 'held' : value.active ? (playing ? 'playing' : 'connecting') : 'idle';
   return { version: 'tour-audio-catchup-20261217', build: config.telemetryBuild, capturedAt: new Date().toISOString(),
     active: value.active, creating: value.creating, foreground, sessionId: value.sessionId, roomId: value.roomId,
@@ -136,6 +139,8 @@ function accept(owner, value) {
     owner.timelineChanged = true;
     recordLifecycle(owner, 'hls-stream-changed');
   }
+  if (owner.protocol === 'hls' && value.streamId && value.streamId === prior && value.streamId !== owner.previousStreamId
+    && Number(value.sentBytes) > Number(owner.state.sentBytes)) owner.lastDeliveryAt = Date.now();
   owner.state = value;
   const waiting = value.schedulerStatus === 'waiting-next-arrival' || value.schedulerStatus === 'waiting-arrival';
   const reason = waiting && (value.resume && value.resume.reason || value.arrival && value.arrival.status || 'waiting');
@@ -166,6 +171,15 @@ function recordRouteProgress(owner, span) {
   timing.routeProgressMs = Math.max(0, Date.now() - owner.sourceAt);
   timing.routeStageId = span.stageId;
 }
+function acceptsHlsProgress(owner, time) {
+  const state = owner.state;
+  const startup = state.transport?.startup;
+  if (owner.timelineChanged) return false;
+  if (startup && (startup.streamId !== state.streamId || state.streamId === owner.previousStreamId
+    || startup.firstFlushMs == null)) return false;
+  if (state.status === 'ready') return false;
+  return !Number.isFinite(state.mediaTimeSeconds) || time <= state.mediaTimeSeconds + 2;
+}
 function play(owner) {
   if (!owns(owner) || interruption.blocked() || owner.state.playbackFinished) return;
   const previous = audio.snapshot();
@@ -176,6 +190,7 @@ function play(owner) {
   owner.stalled = false; owner.progressAt = Date.now(); owner.mediaTime = 0;
   owner.connectionVersion = (owner.connectionVersion || 0) + 1;
   owner.startup = null;
+  owner.lastDeliveryAt = null;
   lastNativeControl = '';
   audio.playLive('tour', { id: owner.id, url: owner.url + '&connection=' + Date.now() + '-' + owner.connectionVersion, title: owner.state && owner.state.itemTitle || '寻迹 · 城市漫游' }, {
     liveEvent(name, time) {
@@ -187,6 +202,7 @@ function play(owner) {
       }
       const timing = owner.startup, key = name + 'Ms';
       if (!timing || timing[key] != null) return;
+      if (name === 'progress' && owner.protocol === 'hls' && !acceptsHlsProgress(owner, time)) return false;
       timing[key] = Math.max(0, Date.now() - owner.sourceAt);
       if (name === 'progress') { timing.firstTimeSeconds = time; owner.progressed = true; }
     },
@@ -225,8 +241,15 @@ function checkProgress(owner) {
     || !backgroundListening.allowed() || !owner.connectionVersion) { owner.progressAt = now; return; }
   const current = playback.live && playback.item && playback.item.id === owner.id;
   if (!current && playback.owner) { owner.progressAt = now; return; }
-  const timeout = !current || !playback.requested || owner.state.status === 'ready' ? 6000 : owner.mediaTime > 0 ? 10000 : owner.startupTimeout;
-  if (current && Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
+  let timeout = owner.startupTimeout;
+  if (!current || !playback.requested || (owner.state.status === 'ready' && owner.protocol !== 'hls')) timeout = 6000;
+  else if (owner.mediaTime > 0) {
+    timeout = PROGRESS_TIMEOUT_MS;
+    if (owner.protocol === 'hls' && owner.state.status === 'streaming') {
+      timeout = owner.lastDeliveryAt > owner.progressAt ? HLS_REBUFFER_TIMEOUT_MS : HLS_PROGRESS_TIMEOUT_MS;
+    }
+  }
+  if (current && validClock(owner, playback) && Number.isFinite(playback.time) && playback.time > owner.mediaTime) {
     if (owner.focusRetryGeneration != null && playback.generation > owner.focusRetryGeneration) owner.focusRetryGeneration = null;
     owner.mediaTime = playback.time; owner.progressAt = now; owner.progressed = true;
     if (owner.stalled) { owner.stalled = false; playbackFailure = ''; }
@@ -408,8 +431,12 @@ async function refresh({ timelineOnly = false } = {}) {
     const playback = audio.snapshot(), now = Date.now();
     if (owner.focusRetryGeneration != null && owner.sourceAt != null && now - owner.sourceAt >= STARTUP_TIMEOUT_MS)
       owner.focusRetryGeneration = null;
-    if (foreground && !interruption.blocked() && owner.focusRetryGeneration == null && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
-      && (playback.failed || owner.stalled || owner.timelineChanged || state.status === 'disconnected') && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
+    const waitingForReplacement = owner.protocol === 'hls' && validId(owner.previousStreamId)
+      && state.streamId === owner.previousStreamId && owner.mediaTime === 0 && now - owner.sourceAt < owner.startupTimeout;
+    const disconnected = state.status === 'disconnected' && !waitingForReplacement;
+    if (foreground && playback.generation === playbackGeneration && !owner.reconnecting && !interruption.blocked() && owner.focusRetryGeneration == null
+      && owner.options.following && !owner.pausedIntent && !owner.heldIntent && !playback.nativePaused && !owner.recovering
+      && (playback.failed || owner.stalled || owner.timelineChanged || disconnected) && (owner.recoveryAttempts || 0) < 3 && now >= (owner.nextRecoveryAt || 0)) {
       recordLifecycle(owner, 'foreground-recovery');
       owner.recoveryAttempts = (owner.recoveryAttempts || 0) + 1; owner.nextRecoveryAt = now + 10000 * owner.recoveryAttempts;
       owner.recovering = true; publish();
