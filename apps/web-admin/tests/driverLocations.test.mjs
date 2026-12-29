@@ -206,7 +206,7 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
     '@/types/driver-location': { driverStatusLabels: { online: '在线' } },
   }, {
     defineProps: () => props, defineEmits: () => () => {}, defineExpose: () => {}, useRuntimeConfig: () => ({ public: {} }),
-    document: { createElement: () => ({}) },
+    document: { createElement: () => ({ append(...children) { this.children = children } }) },
     ResizeObserver: class { observe() {} disconnect() {} },
   }))
   const mounting = mounted[0]()
@@ -216,7 +216,7 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
   await mounting
   assert.deepEqual(focusCalls, [[17, [116.44, 39.97]]])
   const pin = [...overlays].find(overlay => overlay.options.content?.className.includes('driver-location-marker')).options.content
-  assert.equal(pin.textContent, '王师傅')
+  assert.equal(pin.children[0].textContent, '王师傅')
   assert.equal(pin.title, '王师傅 · 在线')
   assert.equal(pin.ariaLabel, pin.title)
   const initialFits = fitCalls.length
@@ -231,7 +231,7 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
   assert.equal(focusCalls.length, 2)
   assert.equal(fitCalls.length, initialFits)
   assert.equal(pin.ariaLabel, '李师傅 · 在线')
-  assert.equal(pin.textContent, '李师傅')
+  assert.equal(pin.children[0].textContent, '李师傅')
   assert.equal([...overlays].some(overlay => overlay instanceof Polyline), false)
   props.rows = [
     props.rows[0],

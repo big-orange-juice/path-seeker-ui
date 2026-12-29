@@ -34,7 +34,7 @@ let fitted = false;
 let trajectory: any;
 let startMarker: any;
 let observer: ResizeObserver | undefined;
-const markers = new Map<string, { marker: any; content: HTMLButtonElement }>();
+const markers = new Map<string, { marker: any; content: HTMLButtonElement; nameElement: HTMLSpanElement }>();
 
 function getViewport(): MapViewport | undefined {
   if (!map) return;
@@ -101,10 +101,13 @@ function render() {
     let entry = markers.get(row.roomId);
     if (!entry) {
       const content = document.createElement('button');
+      const nameElement = document.createElement('span');
       content.type = 'button';
+      nameElement.className = 'driver-location-marker__name';
+      content.append(nameElement);
       const marker = new sdk.Marker({ content, anchor: 'bottom-center', position: [row.longitude, row.latitude] });
       marker.on('click', () => emit('select', row.roomId));
-      entry = { marker, content };
+      entry = { marker, content, nameElement };
       markers.set(row.roomId, entry);
       map.add(marker);
     }
@@ -112,7 +115,7 @@ function render() {
     entry.marker.setzIndex(row.roomId === props.selectedId ? 200 : 100);
     const name = row.displayName || row.phone || '车夫';
     const label = `${name} · ${driverStatusLabels[row.status]}`;
-    entry.content.textContent = name;
+    entry.nameElement.textContent = name;
     entry.content.title = label;
     entry.content.ariaLabel = label;
     entry.content.className = `driver-location-marker ${row.status === 'online' ? 'is-online' : ''} ${row.roomId === props.selectedId ? 'is-selected' : ''}`;
@@ -184,26 +187,16 @@ onBeforeUnmount(() => { alive = false; observer?.disconnect(); map?.destroy(); m
 .driver-location-marker {
   position: relative;
   display: block;
-  width: max-content;
-  min-width: 40px;
-  max-width: 140px;
+  width: 40px;
   height: 64px;
   padding: 0 4px;
   border: 0;
   background: transparent;
-  color: #17202a;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 16px;
-  white-space: nowrap;
   overflow: visible;
-  text-overflow: ellipsis;
-  text-shadow: 0 0 2px #fff, 0 1px 3px #fff;
   cursor: pointer;
   filter: drop-shadow(0 2px 3px #0004);
 }
-.driver-location-marker::before,
-.driver-location-marker::after {
+.driver-location-marker::before {
   content: '';
   position: absolute;
   left: 50%;
@@ -219,7 +212,35 @@ onBeforeUnmount(() => { alive = false; observer?.disconnect(); map?.destroy(); m
   transform: translateX(-50%) rotate(-45deg);
   background: #64748b;
 }
+.driver-location-marker__name {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 2;
+  display: block;
+  max-width: 140px;
+  overflow: hidden;
+  padding: 2px 7px;
+  border: 1px solid #dbe5df;
+  border-radius: 999px;
+  background: #fff;
+  color: #17202a;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
 .driver-location-marker::after {
+  content: '';
+  position: absolute;
+  top: 19px;
+  left: 50%;
+  z-index: 1;
+  width: 40px;
+  height: 40px;
+  pointer-events: none;
   background: url('../../assets/icons/driver-tricycle.svg') center / 28px 28px no-repeat;
   transform: translateX(-50%);
 }
