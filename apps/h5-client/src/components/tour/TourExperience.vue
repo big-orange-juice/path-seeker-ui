@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useElementSize, useFullscreen as useVideoFullscreen } from '@vueuse/core'
-import { Focus, Languages, ListMusic, Maximize2, MessageCircle, Mic, Minimize2, Minus, Navigation, Plus, Route, UserRound } from 'lucide-vue-next'
+import { Focus, Languages, ListMusic, Maximize2, MessageCircle, MessageCircleQuestionMark, Minimize2, Minus, Navigation, Plus, Route, UserRound } from 'lucide-vue-next'
 import { isTourLocale, TOUR_LANGUAGES, type TourLocale } from '@path-seeker/ts-shared'
 import TourLanguageGate from '@/components/tour/TourLanguageGate.vue'
 import PostcardComposer from '@/components/postcards/PostcardComposer.vue'
@@ -567,7 +567,7 @@ onBeforeUnmount(() => {
           @click="openVoiceAsk"
         >
           <VoiceWave v-if="voice.audioActive.value" :level="voice.audioLevel?.value" />
-          <Mic v-else :size="22" aria-hidden="true" />
+          <MessageCircleQuestionMark v-else :size="25" :stroke-width="1.8" aria-hidden="true" />
         </button>
         <p class="tour-voice-hint" :class="{ 'is-active': askStore.voiceInputActive || voice.error.value }" role="status">
           {{ voiceHint }}
@@ -613,7 +613,7 @@ onBeforeUnmount(() => {
 .tour-voice-button{touch-action:none;user-select:none}
 .tour-voice-button:disabled{opacity:.5}
 .tour-voice{position:absolute;left:510px;bottom:32px;z-index:9;display:flex;flex-direction:column;align-items:center;gap:6px;transform:translateX(-50%)}
-.tour-voice-button{display:grid;place-items:center;width:58px;height:58px;padding:0;border:1px solid #dbe5df;border-radius:50%;background:var(--tour-lake);color:#fff;box-shadow:0 10px 26px #183e4340;transition:transform .16s ease,box-shadow .16s ease,background .16s ease}
+.tour-voice-button{display:grid;place-items:center;width:62px;height:62px;padding:0;border:1px solid #dbe5df;border-radius:50%;background:linear-gradient(145deg,#285c5f,var(--tour-lake));color:#fff;box-shadow:0 0 0 5px #ffffffb8,0 10px 26px #183e4340;transition:transform .16s ease,box-shadow .16s ease,background .16s ease}
 .tour-voice-button:active{transform:scale(.95)}
 .tour-voice-button:focus-visible{outline:2px solid var(--tour-lake);outline-offset:3px}
 .tour-voice-button.is-listening{background:#fff;color:var(--tour-lake);box-shadow:0 0 0 6px #183e431f,0 10px 26px #183e4340}

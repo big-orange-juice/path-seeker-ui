@@ -110,8 +110,11 @@ function render() {
     }
     entry.marker.setPosition([row.longitude, row.latitude]);
     entry.marker.setzIndex(row.roomId === props.selectedId ? 200 : 100);
-    entry.content.textContent = row.displayName || row.phone || '车夫';
-    entry.content.title = `${entry.content.textContent} · ${driverStatusLabels[row.status]}`;
+    const name = row.displayName || row.phone || '车夫';
+    const label = `${name} · ${driverStatusLabels[row.status]}`;
+    entry.content.textContent = name;
+    entry.content.title = label;
+    entry.content.ariaLabel = label;
     entry.content.className = `driver-location-marker ${row.status === 'online' ? 'is-online' : ''} ${row.roomId === props.selectedId ? 'is-selected' : ''}`;
   }
   for (const [id, entry] of markers) {
@@ -178,8 +181,49 @@ onBeforeUnmount(() => { alive = false; observer?.disconnect(); map?.destroy(); m
 </template>
 
 <style>
-.driver-location-marker { white-space: nowrap; border: 2px solid #fff; border-radius: 6px; padding: 5px 9px; background: #64748b; color: #fff; font-size: 12px; cursor: pointer; box-shadow: 0 2px 6px #0003; }
-.driver-location-marker.is-online { background: #16786b; }
-.driver-location-marker.is-selected { outline: 3px solid #e4b763; }
+.driver-location-marker {
+  position: relative;
+  display: block;
+  width: max-content;
+  min-width: 40px;
+  max-width: 140px;
+  height: 64px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: #17202a;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: ellipsis;
+  text-shadow: 0 0 2px #fff, 0 1px 3px #fff;
+  cursor: pointer;
+  filter: drop-shadow(0 2px 3px #0004);
+}
+.driver-location-marker::before,
+.driver-location-marker::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 19px;
+  height: 40px;
+  width: 40px;
+  pointer-events: none;
+}
+.driver-location-marker::before {
+  box-sizing: border-box;
+  border: 2px solid white;
+  border-radius: 50% 50% 50% 3px;
+  transform: translateX(-50%) rotate(-45deg);
+  background: #64748b;
+}
+.driver-location-marker::after {
+  background: url('../../assets/icons/driver-tricycle.svg') center / 28px 28px no-repeat;
+  transform: translateX(-50%);
+}
+.driver-location-marker.is-online::before { background: #16786b; }
+.driver-location-marker.is-selected::before { outline: 3px solid #e4b763; }
 .driver-location-track-start { display: block; white-space: nowrap; border: 2px solid #fff; border-radius: 5px; padding: 3px 6px; background: #16786b; color: #fff; font-size: 11px; box-shadow: 0 2px 6px #0003; }
 </style>

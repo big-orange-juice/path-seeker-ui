@@ -193,7 +193,7 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
   let ready
   const sdk = new Promise(resolve => { ready = resolve })
   const props = vue.reactive({
-    rows: [{ roomId, roomCode: '85631374', longitude: 116.44, latitude: 39.97, status: 'online' }],
+    rows: [{ roomId, roomCode: '85631374', displayName: '王师傅', longitude: 116.44, latitude: 39.97, status: 'online' }],
     selectedId: roomId, focusRequest: 1, history: [record('1', 20), record('2', 10)],
     historyPending: false, historyError: '',
   })
@@ -205,7 +205,7 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
     '@/utils/amap': { loadAdminAMap: () => sdk },
     '@/types/driver-location': { driverStatusLabels: { online: '在线' } },
   }, {
-    defineProps: () => props, defineEmits: () => () => {}, useRuntimeConfig: () => ({ public: {} }),
+    defineProps: () => props, defineEmits: () => () => {}, defineExpose: () => {}, useRuntimeConfig: () => ({ public: {} }),
     document: { createElement: () => ({}) },
     ResizeObserver: class { observe() {} disconnect() {} },
   }))
@@ -215,17 +215,23 @@ test('map focuses after SDK loading, preserves viewport during refresh, and rest
   ready({ Map: function () { return map }, Marker, Polyline })
   await mounting
   assert.deepEqual(focusCalls, [[17, [116.44, 39.97]]])
+  const pin = [...overlays].find(overlay => overlay.options.content?.className.includes('driver-location-marker')).options.content
+  assert.equal(pin.textContent, '王师傅')
+  assert.equal(pin.title, '王师傅 · 在线')
+  assert.equal(pin.ariaLabel, pin.title)
   const initialFits = fitCalls.length
   const line = [...overlays].find(overlay => overlay instanceof Polyline)
   assert.deepEqual(line.options.path, [[116.44, 39.97], [116.44, 39.97]])
   props.focusRequest += 1
   await vue.nextTick()
   assert.equal(focusCalls.length, 2)
-  props.rows = [{ ...props.rows[0], longitude: 116.45 }]
+  props.rows = [{ ...props.rows[0], longitude: 116.45, displayName: '李师傅' }]
   props.history = [record('3', 5)]
   await vue.nextTick()
   assert.equal(focusCalls.length, 2)
   assert.equal(fitCalls.length, initialFits)
+  assert.equal(pin.ariaLabel, '李师傅 · 在线')
+  assert.equal(pin.textContent, '李师傅')
   assert.equal([...overlays].some(overlay => overlay instanceof Polyline), false)
   props.rows = [
     props.rows[0],
