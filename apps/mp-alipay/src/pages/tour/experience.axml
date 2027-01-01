@@ -50,7 +50,9 @@
               </view>
             </view>
           </scroll-view>
-          <view class="voice-button" role="button" aria-label="{{messages.voiceHint}}" onTap="startRecording"><view class="voice-mic-icon"><view class="voice-mic-head" /><view class="voice-mic-stem" /></view></view>
+          <view class="voice-button" role="button" aria-label="{{messages.voiceHint}}" onTap="startRecording">
+            <view class="voice-bubble" aria-hidden="true"><view/><view/><view/></view>
+          </view>
         </view>
         <include src="./playback-dock.axml"/>
       </view>

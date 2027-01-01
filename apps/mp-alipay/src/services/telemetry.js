@@ -53,10 +53,13 @@ function record(kind, values = {}, error) {
       stageId: businessId(details.stageId), sessionId, language: label(details.language), roomLanguage: label(details.roomLanguage),
       scheduler: label(details.scheduler), arrival: label(details.arrival), reason: label(details.reason),
       status: numeric(error && error.status), code: numeric(error && (error.code || error.cause && error.cause.error)),
-      signature: fingerprint(error)
+      signature: fingerprint(error), epochId: businessId(details.epochId)
     };
+    for (const name of ['elapsedMs', 'audibleMs', 'silenceMs', 'stallMs', 'stallCount', 'sessionCount', 'missingCount', 'sequence']) {
+      if (numeric(details[name]) >= 0) event[name] = details[name];
+    }
     const last = queue[queue.length - 1];
-    if (last && now - Date.parse(last.at) < 1000 && ['kind','signature','language','roomLanguage','sessionId','roomId','reason','scheduler','stageId'].every(name => last[name] === event[name])) return;
+    if (last && now - Date.parse(last.at) < 1000 && ['kind','signature','language','roomLanguage','sessionId','roomId','reason','scheduler','stageId','epochId','sequence','visitId'].every(name => last[name] === event[name])) return;
     queue.push(event);
     if (queue.length > 50) queue.shift();
     persist(); schedule();

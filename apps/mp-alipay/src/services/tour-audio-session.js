@@ -1,6 +1,7 @@
 const auth = require('./auth');
 const http = require('./http');
 const telemetry = require('./telemetry');
+const playbackMetrics = require('./tour-playback-metrics');
 const audio = require('./audio');
 const backgroundListening = require('./background-listening');
 const interruption = require('./audio-interruption');
@@ -152,7 +153,10 @@ function accept(owner, value) {
   const audible = snapshot().audible;
   recordRouteProgress(owner, audible);
   audio.updateLive({ title: audible && audible.title || '寻迹 · 城市漫游' });
-  if (visitFinished(value) || ['closed', 'ended', 'expired'].includes(value.status)) { publish(); if (owns(owner)) stop(value.error || ''); return false; }
+  if (visitFinished(value) || ['closed', 'ended', 'expired'].includes(value.status)) {
+    if (!owner.endReason) owner.endReason = value.error ? 'error' : value.visit?.status === 3 ? 'abandoned' : visitFinished(value) ? 'completed' : value.status;
+    publish(); if (owns(owner)) stop(value.error || ''); return false;
+  }
   publish(); return true;
 }
 function mediaUrl(value) {
@@ -188,6 +192,7 @@ function play(owner) {
   owner.previousStreamId = owner.playbackGeneration === undefined ? '' : owner.state.streamId;
   owner.timelineChanged = false;
   owner.stalled = false; owner.progressAt = Date.now(); owner.mediaTime = 0;
+  owner.metrics.resetClock();
   owner.connectionVersion = (owner.connectionVersion || 0) + 1;
   owner.startup = null;
   owner.lastDeliveryAt = null;
@@ -236,6 +241,11 @@ function play(owner) {
 }
 function checkProgress(owner) {
   const playback = audio.snapshot(), now = Date.now();
+  if (playback.live && playback.item?.id === owner.id && playback.playing && !playback.failed && !playback.nativePaused
+    && !owner.pausedIntent && !owner.heldIntent && !owner.reconnecting && !interruption.blocked()
+    && owner.state.streamId !== owner.previousStreamId && validClock(owner, playback)) {
+    owner.metrics.progress(playback.time, owner.state.timeline);
+  }
   if (!foreground || owner.reconnecting || owner.timelineChanged || owner.pausedIntent || owner.heldIntent || interruption.blocked()
     || playback.nativePaused || playback.failed || owner.state.paused || owner.state.held
     || !backgroundListening.allowed() || !owner.connectionVersion) { owner.progressAt = now; return; }
@@ -257,7 +267,7 @@ function checkProgress(owner) {
   } else if (now - owner.progressAt >= timeout && !owner.stalled) {
     owner.stalled = true;
     playbackFailure = '音频连接未开始播放或已卡住，请点击重试；仍无声时请复制诊断记录';
-    telemetry.record('audio_stalled', { reason: owner.mediaTime > 0 ? 'progress_timeout' : 'startup_timeout' });
+    owner.metrics.stalled(owner.mediaTime > 0 ? 'progress_timeout' : 'startup_timeout', owner.progressAt);
     diag('tour-audio-stalled', diagnostics());
   }
 }
@@ -305,7 +315,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
     && (session.options.preferMp3 || needsMp3Retry(session, audio.snapshot()))) {
     options = Object.assign({}, options, { preferMp3: true });
   }
-  const release = stop('', { waitForPlayer: rebuildForRetry });
+  const release = stop('', { waitForPlayer: rebuildForRetry, reason: rebuildForRetry ? 'retry' : 'replaced' });
   if (!options.startStageId) {
     const saved = checkpoint.read(currentUser(), options);
     if (saved) options = Object.assign({}, options, { checkpoint: saved });
@@ -336,6 +346,7 @@ async function start(options, { rebuildForRetry = false } = {}) {
       owner.protocol = /\.m3u8(?:\?|$)/i.test(owner.url) ? 'hls' : 'mp3';
       if (!owner.state || owner.state.sessionId !== owner.id) throw Error('持续讲解状态返回无效');
       recordDetached('create-success', owner);
+      owner.metrics = playbackMetrics.create(owner);
       pending = null; session = owner;
       telemetry.record('session_ready', options);
       if (visitFinished(owner.state)) { accept(owner, owner.state); return owner.state; }
@@ -527,8 +538,18 @@ function reconnect(owner) {
   })();
   return owner.reconnecting;
 }
-function stop(error = '', { waitForPlayer = false, waitForServer = true, lostSession = null, revokeSession = true } = {}) {
+function translationMissing(roomId, epochId, sequence) {
+  if (session && owns(session) && session.options.roomId === roomId && !session.options.roomMuted)
+    session.metrics.missingAudio(epochId, sequence);
+}
+function roomClosed(roomId) {
+  if (session && session.options.roomId === roomId) session.endReason = 'room_closed';
+}
+function stop(error = '', { waitForPlayer = false, waitForServer = true, lostSession = null, revokeSession = true, reason } = {}) {
   const owner = session;
+  if (owner && owner.userId === currentUser()) {
+    owner.metrics.finish(owner.endReason || reason || (error || playbackFailure || owner.stalled ? 'error' : 'exit'));
+  }
   if (owner) checkpoint.save(owner, audio.snapshot(), true);
   if (session || pending) recordDetached(pending ? 'create-cancelled' : 'stopped', session || pending, error);
   if (session) session.controls.close();
@@ -559,4 +580,4 @@ auth.subscribe(() => {
     stop(); detachedLifecycle = []; failure = ''; diagnosticUser = ''; publish();
   }
 });
-module.exports = { supported, active, activeForRoom, snapshot, diagnostics, captureIntent, subscribe, start, control, refresh, setForeground, setPaused, release, resumeVideo, stop };
+module.exports = { supported, active, activeForRoom, snapshot, diagnostics, captureIntent, subscribe, start, control, refresh, setForeground, setPaused, release, resumeVideo, stop, translationMissing, roomClosed };

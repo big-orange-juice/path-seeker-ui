@@ -88,11 +88,10 @@ page { height: 100%; overflow: hidden; }
 .chapter { margin-top: 24rpx; border-top: 1rpx solid #d4e0d9; }
 .extra-row, .sequence-row { padding: 20rpx 0; border-top: 1rpx solid #d4e0d9; }
 .settings-row { display: flex; align-items: center; gap: 12rpx; padding: 18rpx 0; }
-.voice-button { position: absolute; right: 30rpx; bottom: 0; z-index: 6; display: flex; align-items: center; justify-content: center; width: 84rpx; height: 84rpx; border-radius: 50%; background: #183e43; color: #fff; box-shadow: 0 6rpx 26rpx #183e4333; pointer-events: auto; }
-.voice-mic-icon { position: relative; width: 28rpx; height: 38rpx; }
-.voice-mic-head { position: absolute; left: 7rpx; top: 0; width: 14rpx; height: 24rpx; border: 3rpx solid currentColor; border-radius: 10rpx; }
-.voice-mic-stem { position: absolute; left: 4rpx; bottom: 0; width: 20rpx; height: 14rpx; border: 3rpx solid currentColor; border-top: 0; border-radius: 0 0 12rpx 12rpx; }
-.voice-button.holding { background: #a4483b; }
+.voice-button { position: absolute; right: 30rpx; bottom: 0; z-index: 6; display: flex; align-items: center; justify-content: center; width: 92rpx; height: 92rpx; border-radius: 50%; background: linear-gradient(145deg, #285c5f, #183e43); box-shadow: 0 0 0 4rpx #ffffffdb, 0 6rpx 24rpx #183e4340; pointer-events: auto; }
+.voice-bubble { display: flex; align-items: center; justify-content: center; gap: 4rpx; width: 46rpx; height: 42rpx; border-radius: 22rpx 22rpx 22rpx 4rpx; background: #fff; }
+.voice-bubble view { width: 4rpx; height: 12rpx; border-radius: 2rpx; background: #183e43; }
+.voice-bubble view:nth-child(2) { height: 24rpx; }
 .record-note { position: absolute; bottom: 390rpx; right: 24rpx; z-index: 12; padding: 16rpx; border-radius: 14rpx; background: #f8faf9; color: #183e43; }
 .arrival-prompt { position: absolute; right: 24rpx; top: 170rpx; z-index: 11; width: 280rpx; height: 280rpx; overflow: hidden; border: 1rpx solid #d4e0d9; border-radius: 20rpx; background: #f8faf9; color: #183e43; box-shadow: 0 10rpx 30rpx #183e4324; }
 .arrival-image, .arrival-shade { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
@@ -117,10 +116,8 @@ page { height: 100%; overflow: hidden; }
 .dock-modes{display:flex;align-items:center;justify-content:space-between;gap:16rpx;min-height:88rpx;border-bottom:1px solid #e3ece7}
 .dock-modes button{display:block;min-height:88rpx;margin:0;padding:8rpx 0;border:0;border-radius:0;background:transparent;color:#183e43;font-size:20rpx;line-height:1.4;text-align:left;box-sizing:border-box}
 .dock-mode-content{display:flex;align-items:center;gap:12rpx;width:100%;min-width:0;min-height:72rpx}.dock-mode-content text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dock-modes .dock-room{flex:1 1 0;width:0;min-width:0;font-weight:600}.dock-modes .dock-now,.dock-modes .dock-nearby{flex:0 0 180rpx;width:180rpx;min-width:180rpx;max-width:180rpx;color:#74877e}.dock-now .dock-mode-content,.dock-nearby .dock-mode-content{justify-content:flex-end}.dock-now text,.dock-nearby text{white-space:normal;overflow-wrap:anywhere;line-height:1.2}.dock-modes .dock-now.is-active,.dock-modes .dock-nearby.is-active{color:#183e43}.dock-modes .dock-now[disabled]{opacity:.4}
+.dock-modes .dock-now,.dock-modes .dock-nearby{flex:1 1 0;min-width:0;color:#74877e}.dock-nearby .dock-mode-content{justify-content:flex-end}.dock-now text,.dock-nearby text{white-space:normal;overflow-wrap:anywhere;line-height:1.2}.dock-modes .dock-now.is-active,.dock-modes .dock-nearby.is-active{color:#183e43}.dock-modes .dock-now[disabled]{opacity:.4}
 .dock-switch{position:relative;flex:0 0 48rpx;width:48rpx;min-width:48rpx;height:28rpx;border-radius:20rpx;background:#cedbd3}.dock-switch view{position:absolute;top:6rpx;left:6rpx;width:16rpx;height:16rpx;border-radius:50%;background:#fff}.is-active .dock-switch{background:#367a68}.is-active .dock-switch view{left:26rpx}
-.dock-live-dot{flex:0 0 12rpx;height:12rpx;border-radius:50%;background:#3b9279}
-.dock-headphones-icon{position:relative;box-sizing:border-box;flex:0 0 28rpx;width:28rpx;height:28rpx;border:3rpx solid currentColor;border-bottom:0;border-radius:18rpx 18rpx 0 0}.dock-headphones-icon:before,.dock-headphones-icon:after{position:absolute;bottom:-2rpx;width:6rpx;height:14rpx;border-radius:3rpx;background:currentColor;content:''}.dock-headphones-icon:before{left:-3rpx}.dock-headphones-icon:after{right:-3rpx}
 .dock-main{display:flex;align-items:center;gap:24rpx;padding:24rpx 0 12rpx}.dock-main button{margin:0}
 .dock-play{display:flex;align-items:center;justify-content:center;flex:0 0 96rpx;width:96rpx;height:96rpx;min-height:96rpx;padding:0;border:0;border-radius:32rpx;background:#183e43;color:#fff;box-shadow:0 8rpx 24rpx #183e4320}
 .dock-play-icon{width:0;height:0;margin-left:6rpx;border-top:16rpx solid transparent;border-bottom:16rpx solid transparent;border-left:24rpx solid currentColor}.dock-pause-icon{width:26rpx;height:32rpx;border-left:8rpx solid currentColor;border-right:8rpx solid currentColor;box-sizing:border-box}

@@ -34,6 +34,7 @@ function cancelRecovery() {
 }
 function forget() { recoveryEnabled = false; desired = null; retryCount = 0; cancelRecovery(); recovery.remove(userId || (auth.current() || {}).userId); }
 function finishRoom(room = state.room) {
+  if (room) tourAudio.roomClosed(room.roomId);
   languageChange = null;
   const previous = connection; connection = null; version++;
   state = Object.assign({}, state, { room: Object.assign({}, room, { status: 'closed' }), following: false,
@@ -236,6 +237,9 @@ function event(message) {
   if (message.type === 'text.delta') values.translated = state.translated + (payload.content || '');
   if (message.type === 'translation.final') {
     values.translated = payload.text || '';
+    if (state.room && !state.room.isHost && payload.audioMissing === true && values.translated.trim()) {
+      tourAudio.translationMissing(state.room.roomId, message.epochId, message.sequence);
+    }
     if (state.room && !state.room.isHost && values.translated.trim() && !state.audioReceived && !state.audioError) values.audioError = '本段只收到译文，未收到语音，请等待下一段讲解';
   }
   if (message.type === 'audio.started') values.audioError = '';
@@ -247,6 +251,7 @@ function event(message) {
   if (message.type === 'room.input.drained' && (!drainedEpoch || !state.room || !state.room.epochId || drainedEpoch === state.room.epochId)) values.inputDraining = false;
   if (message.type === 'room.started') { values.inputDraining = false; values.notice = '讲解中'; values.room = Object.assign({}, state.room, { status: 'live', epochId: message.epochId || (state.room || {}).epochId }); }
   if (message.type === 'room.draining') { questions.reset(false); values.room = Object.assign({}, state.room, { status: 'draining' }); values.notice = '讲解即将结束，正在接收剩余语音'; }
+  if (message.type === 'room.closed' && state.room) tourAudio.roomClosed(state.room.roomId);
   if (message.type === 'room.closed' && payload.mode === 'immediate') { finishRoom(); return; }
   if (message.type === 'room.closed') { state = Object.assign({}, state, { room: Object.assign({}, state.room, { status: 'closed' }) }); forget(); questions.reset(false); values.reconnecting = false; values.following = false; values.error = ''; values.audioError = ''; values.inputDraining = false; values.translationPending = false; pendingTranslations.clear(); values.room = state.room; values.speaking = false; values.notice = '讲解已结束，剩余语音将继续播放'; }
   if (message.type === 'room.draining') forget();

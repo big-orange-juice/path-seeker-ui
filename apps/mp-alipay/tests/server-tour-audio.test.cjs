@@ -2367,6 +2367,74 @@ test('following recovery preserves the session guide after browsing a node with 
   assert.equal(fixture.requests.filter(request => /TourAudioSessions$/.test(request.options.url)).length, 1);
 });
 
+test('a pending telemetry request and unavailable telemetry storage do not block HLS recovery or stop', async context => {
+  const { fixture, start, reply, service, assignments } = iPhoneFollow(context);
+  const telemetry = fixture.load('services/telemetry');
+  const write = fixture.my.setStorageSync;
+  let failedWrites = 0;
+  fixture.my.setStorageSync = entry => {
+    if (/telemetry:|playback-visits:/.test(entry.key)) {
+      failedWrites++;
+      throw Error('storage full');
+    }
+    return write(entry);
+  };
+  telemetry.init(() => ({ sessionId: service.snapshot().sessionId }));
+  await start('live.m3u8');
+  const delivery = telemetry.flush();
+  const upload = fixture.requests.at(-1);
+  assert.match(upload.options.url, /ClientTelemetry\/events$/);
+  const recovery = service.refresh();
+  reply(fixture.requests.at(-1), { status: 'disconnected' });
+  for (const command of ['resume', 'reconnect']) {
+    await tick();
+    const request = fixture.requests.at(-1);
+    assert.equal(request.options.data.command, command);
+    reply(request);
+  }
+  await recovery;
+  assert.equal(assignments(), 2);
+  const stopped = service.stop();
+  const revoke = fixture.requests.at(-1);
+  assert.equal(revoke.options.method, 'DELETE');
+  revoke.ok();
+  await stopped;
+  assert.equal(service.active(), false);
+  assert.ok(failedWrites > 0);
+  upload.reject({ errorMessage: 'timeout' });
+  await delivery;
+});
+
+test('disabled telemetry leaves playback storage and network untouched by diagnostics', async context => {
+  const { fixture, start, service } = setup(context);
+  fixture.load('config').telemetry = false;
+  await start();
+  service.stop();
+  assert.equal(service.active(), false);
+  assert.equal(fixture.requests.some(call => call.options.url.endsWith('/ClientTelemetry/events')), false);
+  assert.equal([...fixture.storage.keys()].some(key => key.includes('playback-visits:')), false);
+});
+
+test('native playback emits metrics once and preserves the room close reason', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { fixture, start, state, manager, service } = setup(context);
+  const events = [];
+  fixture.load('services/telemetry').record = (kind, data) => events.push({ kind, ...data });
+  Object.assign(state(), { timeline: [{ start: 0, end: 1, kind: 'silence' },
+    { start: 1, end: 5, kind: 'route', stageId: stageIds[0] }] });
+  await start();
+  context.mock.timers.tick(2000);
+  manager.currentTime = 2;
+  manager.emit('TimeUpdate');
+  service.translationMissing(roomId, '17', 1);
+  service.roomClosed(roomId);
+  service.stop();
+  assert.equal(events.filter(event => event.kind === 'audio_first_audible').length, 1);
+  assert.equal(events.find(event => event.kind === 'audio_play_summary').audibleMs, 1000);
+  assert.equal(events.find(event => event.kind === 'visit_summary').missingCount, 1);
+  assert.equal(events.find(event => event.kind === 'session_end').reason, 'room_closed');
+});
+
 test('audible node uses the native media clock instead of the server production clock', async context => {
   const { fixture, manager, page, service, start, reply } = setup(context, false, true);
   await start(); manager.currentTime = 142.397;

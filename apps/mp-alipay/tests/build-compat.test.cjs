@@ -56,6 +56,14 @@ test('packaged page templates inline local AXML and ACSS dependencies', () => {
   assert.doesNotMatch(tourAcss, /@import\s+["'][^"']+["']/);
 });
 
+test('packaged tour hides the live commentary shortcut and keeps playback, follow and voice controls', () => {
+  const template = fs.readFileSync(path.resolve(__dirname, '../dist/pages/tour/index.axml'), 'utf8');
+  assert.doesNotMatch(template, /onTap="translationRoom"|messages\.(liveCommentary|commentaryRoom)|实时讲解/);
+  assert.match(template, /onTap="toggleScreenOffListening"/);
+  assert.match(template, /onTap="toggleTracking"/);
+  assert.match(template, /onTap="startRecording"/);
+});
+
 test('packaged language gate renders the configured languages in a scrollable list', () => {
   const template = fs.readFileSync(path.resolve(__dirname, '../dist/pages/tour/index.axml'), 'utf8');
   assert.match(template, /<scroll-view\b[^>]*class="language-gate"[^>]*scroll-y="true"/);
